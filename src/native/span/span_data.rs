@@ -512,6 +512,21 @@ impl SpanData {
         with_ref(slf, |s| (s.trace_id & 0xFFFF_FFFF_FFFF_FFFF) as u64)
     }
 
+    // Only the caller that sets the duration may run the Python finish callbacks.
+    fn _try_finish(slf: &Bound<'_, Self>, finish_ns: i64) -> PyResult<bool> {
+        with_mut(slf, |s| {
+            if s.duration.is_some() {
+                return false;
+            }
+            s.duration = Some(if s.start == 0 {
+                0
+            } else {
+                finish_ns.saturating_sub(s.start)
+            });
+            true
+        })
+    }
+
     // finished property (native for performance - avoids Python property hop)
     #[getter]
     #[inline(always)]
