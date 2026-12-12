@@ -1,4 +1,6 @@
 import _thread
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 import inspect
 import os
@@ -398,6 +400,61 @@ def test_exception_sampler_setup_failure_does_not_claim_tool():
         second.stop()
 
 
+@pytest.mark.subprocess()
+def test_parallel_exception_registration() -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+
+    from ddtrace.internal import monitoring
+    from ddtrace.profiling.collector import CollectorUnavailable
+    from ddtrace.profiling.collector.exception import ExceptionCollector
+
+    ready = threading.Barrier(8, timeout=30)
+
+    def start(collector: ExceptionCollector) -> bool:
+        ready.wait()
+        try:
+            collector.start()
+        except CollectorUnavailable:
+            collector._rollback_start()
+            return False
+        return True
+
+    collectors = [ExceptionCollector() for _ in range(ready.parties)]
+    with ThreadPoolExecutor(max_workers=ready.parties) as pool:
+        started = list(pool.map(start, collectors))
+    assert sum(started) == 1
+    assert monitoring._global_raise_handler is not None
+    collectors[started.index(True)].stop()
+    assert monitoring._global_raise_handler is None
+
+
+@pytest.mark.subprocess()
+def test_parallel_poisson_sequence() -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+    from unittest.mock import patch
+
+    from ddtrace.profiling.collector._fast_poisson import PoissonSampler
+
+    # Every draw from a shared sampler must consume the same sequence as
+    # sequential draws from the same seed, regardless of thread order.
+    with patch("os.urandom", return_value=b"abcdefgh"):
+        shared = PoissonSampler()
+        reference = PoissonSampler()
+    ready = threading.Barrier(8, timeout=30)
+
+    def sample(lam: int) -> list[int]:
+        ready.wait()
+        return [shared.sample(lam) for _ in range(500)]
+
+    with ThreadPoolExecutor(max_workers=ready.parties) as pool:
+        for lam in (10, 100):
+            batches = pool.map(sample, [lam] * ready.parties)
+            values = sorted(value for batch in batches for value in batch)
+            assert values == sorted(reference.sample(lam) for _ in range(500 * ready.parties))
+
+
 def test_poisson_sampling_distribution() -> None:
     """Test that Poisson sampling mean is close to the configured lambda."""
     from ddtrace.profiling.collector._fast_poisson import PoissonSampler
@@ -724,6 +781,122 @@ def test_multithreaded_exception_profiling(tmp_path: Path) -> None:
         if label:
             thread_names.add(profile.string_table[label.str])
     assert len(thread_names) > 1, f"Expected multiple thread names, got: {thread_names}"
+
+
+def test_exception_counts_across_uploads(tmp_path: Path) -> None:
+    _setup_profiler(tmp_path, "concurrent")
+    ready = threading.Barrier(8, timeout=30)
+
+    class CountedError(Exception):
+        def __str__(self) -> str:
+            # Force overlap while formatting the first raise on every thread.
+            if self.args[0] == 0:
+                ready.wait()
+            return "counted"
+
+    def raise_errors() -> str:
+        for i in range(100):
+            try:
+                raise CountedError(i)
+            except CountedError:
+                pass
+            if i == 50:
+                ddup.upload()
+        return threading.current_thread().name
+
+    with exception.ExceptionCollector(sampling_interval=1, collect_message=True):
+        with ThreadPoolExecutor(max_workers=ready.parties) as pool:
+            workers = [pool.submit(raise_errors) for _ in range(ready.parties)]
+            names = [worker.result() for worker in workers]
+    ddup.upload()
+
+    counts: Counter[str] = Counter()
+    for path in tmp_path.glob("concurrent.*.pprof"):
+        profile = pprof_utils.parse_profile(str(path))
+        idx = pprof_utils.get_sample_type_index(profile, "exception-samples")
+        for sample in profile.sample:
+            labels = {profile.string_table[label.key]: profile.string_table[label.str] for label in sample.label}
+            if labels.get("exception type", "").endswith(".CountedError"):
+                assert labels["exception message"] == "counted"
+                counts[labels["thread name"]] += sample.value[idx]
+    assert len(set(names)) == ready.parties
+    assert counts == {name: 100 for name in names}
+
+
+def test_exception_formatting_during_restart(tmp_path: Path) -> None:
+    output_filename = _setup_profiler(tmp_path, "restart")
+    entered = threading.Event()
+    resume = threading.Event()
+
+    class SlowError(Exception):
+        def __str__(self) -> str:
+            entered.set()
+            resume.wait(30)
+            return "old message"
+
+    def raise_error() -> None:
+        try:
+            raise SlowError
+        except SlowError:
+            pass
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with exception.ExceptionCollector(sampling_interval=1, collect_message=True):
+            worker = pool.submit(raise_error)
+            assert entered.wait(30)
+        with exception.ExceptionCollector(sampling_interval=1, collect_message=False):
+            _raise_custom_error()
+            resume.set()
+            worker.result()
+    ddup.upload()
+    profile = pprof_utils.parse_newest_profile(output_filename)
+    types = pprof_utils.get_label_str_values(profile, profile.sample, "exception type")
+    assert any(name.endswith(".CustomError") for name in types)
+    assert not any(name.endswith(".SlowError") for name in types)
+
+
+@pytest.mark.subprocess(env={"DD_PROFILING_EXCEPTION_SAMPLING_INTERVAL": "10"})
+def test_parallel_exception_restart() -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+
+    from ddtrace.internal import monitoring
+    from ddtrace.internal.datadog.profiling import ddup
+    from ddtrace.profiling.profiler import Profiler
+
+    profiler = Profiler(
+        _exception_profiling_enabled=True,
+        _stack_collector_enabled=False,
+        _memory_collector_enabled=False,
+        _lock_collector_enabled=False,
+        _pytorch_collector_enabled=False,
+        enable_code_provenance=False,
+    )
+    ready = threading.Barrier(7, timeout=30)
+    done = threading.Event()
+
+    def raise_errors() -> None:
+        ready.wait()
+        while not done.is_set():
+            try:
+                raise ValueError
+            except ValueError:
+                pass
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        workers = [pool.submit(raise_errors) for _ in range(6)]
+        try:
+            ready.wait()
+            for _ in range(4):
+                profiler.start()
+                assert monitoring._global_raise_handler is not None
+                ddup.upload()
+                profiler.stop()
+                assert monitoring._global_raise_handler is None
+        finally:
+            done.set()
+        for worker in workers:
+            worker.result()
 
 
 def test_exception_with_tracer(tmp_path: Path, tracer: Tracer) -> None:

@@ -1,15 +1,17 @@
+# cython: freethreading_compatible=True
+
 import logging
-import sysconfig as _sysconfig
 import sys
-import threading
 import time
 from typing import Optional
 
+from ddtrace.internal import forksafe
 from ddtrace.internal import uwsgi as _uwsgi
 from ddtrace.internal.datadog.profiling import ddup
 from ddtrace.internal.settings.profiling import config
+from ddtrace.internal.threads import current_thread as _current_thread
 from ddtrace.profiling import collector
-from ddtrace.profiling.collector._fast_poisson import PoissonSampler
+from ddtrace.profiling.collector._fast_poisson cimport PoissonSampler
 
 
 LOG = logging.getLogger(__name__)
@@ -19,8 +21,7 @@ if HAS_MONITORING:
 else:
     _monitoring = None
 
-_GIL_DISABLED = _sysconfig.get_config_var("Py_GIL_DISABLED")
-_current_thread = threading.current_thread
+_registration_lock = forksafe.RLock()
 
 MAX_EXCEPTION_MESSAGE_LEN = 128
 
@@ -37,37 +38,28 @@ MAX_EXCEPTION_MESSAGE_LEN = 128
 
 
 cdef class _SamplerState:
-    """
-    Accessed via the single module-level ``_state`` global from the
-    sys.monitoring callback
-
-    Free-threaded CPython is guarded in
-    ExceptionCollector._start_service; if free-threading support is
-    added, these fields need synchronization
-    """
+    """One immutable configuration and one shared sampler per start."""
     cdef int sampling_interval
     cdef bint collect_message
-    cdef int counter
-    cdef int next_sample
-    cdef object sampler  # PoissonSampler
+    cdef PoissonSampler sampler
 
-    def __init__(self, int sampling_interval, bint collect_message) -> None:
+    def __cinit__(self, int sampling_interval, bint collect_message) -> None:
         self.sampling_interval = sampling_interval
         self.collect_message = collect_message
-        self.counter = 0
-        self.next_sample = sampling_interval
         self.sampler = PoissonSampler()
 
 
-# Single module-level global: None when inactive, set by ExceptionCollector. This
-# is okay to be global. Data race is protected by the GIL and we actually want threads
-# to share sampler state, because the profiler is process scoped, not thread scoped
-cdef _SamplerState _state = None
-
-# Reentrancy guard: _collect_exception can trigger RAISE callbacks
-# (via str(exc_value) raising, or ddup internals). Without this guard,
-# the callback would recurse.
-cdef bint _collecting = False
+# Formatting an exception can reenter the callback. Never suppress a raise
+# on a different thread, even if the formatter releases the GIL.
+cdef extern from *:
+    """
+    #if defined(_MSC_VER)
+    __declspec(thread) static int dd_collecting_exception;
+    #else
+    static __thread int dd_collecting_exception;
+    #endif
+    """
+    bint _collecting "dd_collecting_exception"
 
 
 cdef void _collect_exception(_SamplerState state, object exc_type, object exc_value, object frame, int count) except *:
@@ -98,7 +90,10 @@ cdef void _collect_exception(_SamplerState state, object exc_type, object exc_va
     handle.push_pyframes(frame)
     handle.push_monotonic_ns(time.monotonic_ns())
 
-    handle.flush_sample()
+    # User code (notably __str__) can span a stop and restart. Do not
+    # submit the old collector's message to the new collector.
+    if state is _exception_handler.state:
+        handle.flush_sample()
 
 
 cpdef void _on_exception(object code, int instruction_offset, object exception):
@@ -116,6 +111,12 @@ cpdef void _on_exception(object code, int instruction_offset, object exception):
     cdef _SamplerState state
     _collecting = True
     try:
+        # A Python attribute load gives us a strong reference even if stop
+        # concurrently clears the handler. A Cython global pointer would not.
+        state = _exception_handler.state
+        if state is None:
+            return
+
         # Skip control-flow exceptions (iterator/generator termination).
         if isinstance(exception, (StopIteration, GeneratorExit, StopAsyncIteration)):
             return
@@ -130,22 +131,9 @@ cpdef void _on_exception(object code, int instruction_offset, object exception):
         if tb is None or tb.tb_next is not None:
             return
 
-        state = _state
-        if state is None:
+        # At interval one every raise is sampled, with no shared writes.
+        if state.sampling_interval != 1 and not state.sampler.should_sample(state.sampling_interval):
             return
-
-        state.counter += 1
-
-        if state.counter < state.next_sample:
-            return
-
-        # sampling_interval=1 means sample every exception. Skip Poisson so
-        # variance cannot insert gaps of 2+.
-        if state.sampling_interval == 1:
-            state.next_sample = 1
-        else:
-            state.next_sample = max(state.sampler.sample(state.sampling_interval), 1)
-        state.counter = 0
 
         # Each sampled exception is weighted by sampling_interval (R) so the
         # reported count is an unbiased estimator of the true exception volume
@@ -161,6 +149,7 @@ if HAS_MONITORING:
     class _ExceptionMonitoringHandler(_monitoring.MonitoringEventHandler):
         # Expose the guarded Cython callback without a Python forwarding method.
         on_raise = staticmethod(_on_exception)
+        state = None
 
     _exception_handler = _ExceptionMonitoringHandler()
 else:
@@ -180,12 +169,6 @@ class ExceptionCollector(collector.Collector):
         self._monitoring_registered = False
 
     def _start_service(self) -> None:
-        global _state
-
-        if _GIL_DISABLED:
-            LOG.debug("[profiling] Exception profiling is not supported on free-threaded CPython, skipping")
-            return
-
         if not HAS_MONITORING:
             LOG.debug("[profiling] Exception profiling only supports Python 3.12+, skipping")
             return
@@ -199,20 +182,16 @@ class ExceptionCollector(collector.Collector):
             )
             return
 
-        if _state is not None:
-            # Reject rather than skip: Service.start() must not mark this
-            # collector RUNNING when another instance owns the active
-            # registration, and a non-owner stop must never clear it.
-            raise collector.CollectorUnavailable("an exception profiler is already running")
-
         state = _SamplerState(self._sampling_interval, self._collect_message)
         try:
-            # Register with the shared multiplexer before writing _state so a
-            # registration failure leaves the existing _state untouched.
-            # register_global is the atomic claim: it owns the RAISE event and
-            # rolls itself back on failure. direct=True keeps CPython calling
-            # the guarded Cython callback, as the dedicated slot did before.
-            _monitoring.register_global(_exception_handler, direct=True)
+            # The service lock only covers one collector. The multiplexer
+            # treats repeated registrations of the same handler as a no-op.
+            with _registration_lock:
+                if _exception_handler.state is not None:
+                    raise collector.CollectorUnavailable("an exception profiler is already running")
+                _monitoring.register_global(_exception_handler, direct=True)
+                self._monitoring_registered = True
+                _exception_handler.state = state
         except _monitoring.MonitoringToolUnavailable as e:
             LOG.exception("Failed to set up exception monitoring")
             # Raise instead of returning so Service.start() does not mark this
@@ -222,22 +201,16 @@ class ExceptionCollector(collector.Collector):
             LOG.exception("Failed to register exception monitoring handler")
             raise collector.CollectorUnavailable from e
 
-        _state = state
-        self._monitoring_registered = True
-        LOG.debug("[profiling] ExceptionCollector started: interval=%d", _state.sampling_interval)
+        LOG.debug("[profiling] ExceptionCollector started: interval=%d", state.sampling_interval)
 
     def _stop_service(self) -> None:
-        global _state
-
-        if not self._monitoring_registered:
-            # This collector never owned the registration; leave the active
-            # collector's state untouched.
-            return
-
         try:
-            _monitoring.unregister_global(_exception_handler)
+            with _registration_lock:
+                if not self._monitoring_registered:
+                    return
+                # Even if unregister fails, the callback must become inert.
+                _exception_handler.state = None
+                self._monitoring_registered = False
+                _monitoring.unregister_global(_exception_handler)
         except Exception:
             LOG.debug("[profiling] Failed to unregister exception monitoring handler", exc_info=True)
-
-        self._monitoring_registered = False
-        _state = None

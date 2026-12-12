@@ -1,3 +1,6 @@
+# cython: freethreading_compatible=True
+
+cimport cython
 from libc.math cimport log, exp, sqrt, floor
 from libc.stdint cimport uint64_t
 
@@ -66,6 +69,14 @@ cdef inline int _poisson_ptrs(double lam, uint64_t* state):
             return <int>k
 
 
+cdef inline int _draw(double lam, uint64_t* state):
+    if lam <= 0.0:
+        return 0
+    if lam < 30.0:
+        return _poisson_knuth(lam, state)
+    return _poisson_ptrs(lam, state)
+
+
 cdef class PoissonSampler:
     """Poisson sampler with per-instance RNG state.
 
@@ -74,18 +85,24 @@ cdef class PoissonSampler:
     sequences, and that state is fresh after fork (when the profiler is
     restarted and a new instance is created).
 
-    This Poisson sampler is only intended to be used with the exception profile 
-    collector
+    This Poisson sampler is only intended for the exception profiler.
     """
-    cdef uint64_t _state
 
-    def __init__(self) -> None:
+    def __cinit__(self) -> None:
         self._state = int.from_bytes(_os.urandom(8), "little")
 
     cpdef int sample(self, double lam):
-        if lam <= 0.0:
-            return 0
-        elif lam < 30.0:
-            return _poisson_knuth(lam, &self._state)
-        else:
-            return _poisson_ptrs(lam, &self._state)
+        with cython.critical_section(self):
+            return _draw(lam, &self._state)
+
+    cdef bint should_sample(self, int interval) except -1:
+        # Only C arithmetic inside the critical section. A Python call could
+        # suspend it between consuming a sample and drawing the next gap.
+        with cython.critical_section(self):
+            if self._remaining == 0:
+                self._remaining = interval
+            self._remaining -= 1
+            if self._remaining:
+                return False
+            self._remaining = max(_draw(interval, &self._state), 1)
+            return True
