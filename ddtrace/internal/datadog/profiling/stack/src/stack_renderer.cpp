@@ -368,6 +368,8 @@ Datadog::StackRenderer::postfork_child()
     // have been mid-rehash on either cache when fork was called.
     // Traversing the buckets to free nodes would crash if they were left
     // in an inconsistent state.
+    // Its name string may also have been mid-assignment at the fork.
+    new (&thread_state) ThreadState();
     new (&string_id_cache) std::unordered_map<StringTable::Key, string_id>();
     new (&function_id_cache)
       std::unordered_map<internal::PtrPair, function_id, internal::PtrPairHash, internal::PtrPairEq>();

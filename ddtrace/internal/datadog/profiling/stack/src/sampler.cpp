@@ -688,6 +688,12 @@ Sampler::postfork_child()
     // inherited storage instead of traversing potentially inconsistent state in clear() or push_back().
     new (&interpreter_candidates) std::vector<InterpreterInfo>();
     new (&thread_candidates) std::vector<ThreadCandidate>();
+    new (&process_delta_window) std::vector<double>();
+    process_delta_window_head = 0;
+#if PY_VERSION_HEX >= 0x030b0000
+    // The vanished sampling thread may have been resizing the chunk buffers.
+    stack_chunk = nullptr;
+#endif
 
     // Drop any error inherited from the parent: the parent reports its own errors, and
     // reporting it again here would attribute it to the wrong process.
@@ -934,6 +940,8 @@ Sampler::start()
         ProfilerState::get().native_call_registry.reset();
     }
 
+    process_count = 0;
+    sampler_thread_count = 0;
     sampler_active_.store(true);
 
     // Launch the sampling thread.

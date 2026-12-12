@@ -159,6 +159,27 @@ TEST(SpanLinks, KeysWithEqualIdentifiersInDifferentDomainsAreSeparate)
     EXPECT_EQ(links.get_active_span(task), std::nullopt);
 }
 
+TEST(SpanLinks, ResetWhileLinkingDefersCleanupUntilLastLink)
+{
+    auto& links = Datadog::SpanLinks::get_instance();
+    constexpr uint64_t span_id = 3010;
+    links.on_link_start(span_id);
+    links.on_link_start(span_id);
+    links.reset();
+
+    // Both threads can still publish after a stop. The last one must remove
+    // the previous run's links and leave no pending state for the next run.
+    links.link_span(SpanLinkKey::thread(1), span_id, span_id, "web");
+    EXPECT_FALSE(links.on_link_end(span_id));
+    links.link_span(SpanLinkKey::thread(2), span_id, span_id, "web");
+    EXPECT_TRUE(links.on_link_end(span_id));
+    links.unlink_finished_span(span_id);
+    EXPECT_EQ(links.get_active_span(SpanLinkKey::thread(1)), std::nullopt);
+    EXPECT_EQ(links.get_active_span(SpanLinkKey::thread(2)), std::nullopt);
+    links.on_link_start(span_id);
+    EXPECT_FALSE(links.on_link_end(span_id));
+}
+
 TEST(SpanLinks, FinishingWhileLinkingDefersCleanup)
 {
     auto& links = Datadog::SpanLinks::get_instance();
