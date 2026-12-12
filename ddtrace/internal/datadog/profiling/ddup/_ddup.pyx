@@ -1,6 +1,7 @@
 # distutils: language = c++
-# cython: language_level=3
+# cython: language_level=3, freethreading_compatible=True
 
+from functools import wraps
 import platform
 import types
 from typing import Mapping
@@ -19,6 +20,7 @@ from ddtrace.internal.constants import DEFAULT_SERVICE_NAME
 from ddtrace.internal.datadog.profiling._types import StringType
 from ddtrace.internal.datadog.profiling.code_provenance import get_code_provenance_file
 from ddtrace.internal.datadog.profiling.util import sanitize_string
+from ddtrace.internal.forksafe import RLock
 from ddtrace.internal.runtime import get_process_role
 from ddtrace.internal.runtime import get_runtime_id
 from ddtrace.internal.settings._agent import config as agent_config
@@ -67,6 +69,13 @@ cdef extern from "sample.hpp" namespace "Datadog":
         void push_frame(string_view _name, string_view _filename, uint64_t address, int64_t line)
         void push_pyframes(PyFrameObject* frame)
         bint flush_sample()
+
+cdef extern from "sample_access.hpp" namespace "Datadog":
+    cdef cppclass SampleAccess:
+        pass
+
+    cdef cppclass SampleGuard:
+        bint enter(SampleAccess&) except? False
 
 cdef extern from "sample_manager.hpp" namespace "Datadog":
     cdef cppclass SampleManager:
@@ -389,6 +398,25 @@ cdef int64_t clamp_to_int64_unsigned(value):
 cdef bint _code_provenance_set = False
 
 
+# The native upload lock starts after preparation. Keep the builder's strings,
+# endpoint window and provenance alive until the native call returns, including
+# while detached. Sampling uses the separate native profile mutex.
+_export_lock = RLock()
+
+
+def _serialized(func):
+    @wraps(func)
+    def synchronized(*args, **kwargs):
+        if not _export_lock.acquire(timeout=30):
+            raise TimeoutError("Timed out waiting for the profiler exporter")
+        try:
+            return func(*args, **kwargs)
+        finally:
+            _export_lock.release()
+    return synchronized
+
+
+@_serialized
 def config(
         service: StringType = None,
         env: StringType = None,
@@ -441,6 +469,7 @@ def start() -> None:
     ddup_start()
 
 
+@_serialized
 def set_profiler_settings_json(settings_json: StringType) -> None:
     call_func_with_str(ddup_set_profiler_settings_json, settings_json)
 
@@ -455,9 +484,12 @@ def _get_endpoint(tracer: Tracer) -> str:
     return endpoint
 
 
+@_serialized
 def upload(tracer: Optional[Tracer] = ddtrace.tracer, enable_code_provenance: Optional[bool] = None) -> None:
     global _code_provenance_set
 
+    if not ddup_is_initialized():
+        return
     call_func_with_str(UploaderBuilder.set_runtime_id, get_runtime_id())
     UploaderBuilder.set_process_id()
 
@@ -484,6 +516,7 @@ def upload(tracer: Optional[Tracer] = ddtrace.tracer, enable_code_provenance: Op
         ddup_upload()
 
 
+@_serialized
 def reset(tracer: Optional[Tracer] = ddtrace.tracer) -> None:
     """Discard everything recorded since the last upload, and start the next profile window now."""
     if tracer is not None:
@@ -495,6 +528,7 @@ def reset(tracer: Optional[Tracer] = ddtrace.tracer) -> None:
 
 cdef class SampleHandle:
     cdef Sample *ptr
+    cdef SampleAccess access
 
     def __cinit__(self) -> None:
         self.ptr = NULL
@@ -509,47 +543,58 @@ cdef class SampleHandle:
             self.ptr = NULL  # defensively, in case of post-dealloc access in native
 
     def push_cputime(self, value: int, count: int) -> None:
-        if self.ptr is not NULL:
+        cdef SampleGuard guard
+        if guard.enter(self.access) and self.ptr is not NULL:
             self.ptr.push_cputime(clamp_to_int64_unsigned(value), clamp_to_int64_unsigned(count))
 
     def push_walltime(self, value: int, count: int) -> None:
-        if self.ptr is not NULL:
+        cdef SampleGuard guard
+        if guard.enter(self.access) and self.ptr is not NULL:
             self.ptr.push_walltime(clamp_to_int64_unsigned(value), clamp_to_int64_unsigned(count))
 
     def push_acquire(self, value: int, count: int) -> None:
-        if self.ptr is not NULL:
+        cdef SampleGuard guard
+        if guard.enter(self.access) and self.ptr is not NULL:
             self.ptr.push_acquire(clamp_to_int64_unsigned(value), clamp_to_int64_unsigned(count))
 
     def push_release(self, value: int, count: int) -> None:
-        if self.ptr is not NULL:
+        cdef SampleGuard guard
+        if guard.enter(self.access) and self.ptr is not NULL:
             self.ptr.push_release(clamp_to_int64_unsigned(value), clamp_to_int64_unsigned(count))
 
     def push_alloc(self, value: int, count: int) -> None:
-        if self.ptr is not NULL:
+        cdef SampleGuard guard
+        if guard.enter(self.access) and self.ptr is not NULL:
             self.ptr.push_alloc(clamp_to_int64_unsigned(value), clamp_to_int64_unsigned(count))
 
     def push_heap(self, value: int, count: int) -> None:
-        if self.ptr is not NULL:
+        cdef SampleGuard guard
+        if guard.enter(self.access) and self.ptr is not NULL:
             self.ptr.push_heap(clamp_to_int64_unsigned(value), clamp_to_int64_unsigned(count))
 
     def push_gpu_gputime(self, value: int, count: int) -> None:
-        if self.ptr is not NULL:
+        cdef SampleGuard guard
+        if guard.enter(self.access) and self.ptr is not NULL:
             self.ptr.push_gpu_gputime(clamp_to_int64_unsigned(value), clamp_to_int64_unsigned(count))
 
     def push_gpu_memory(self, value: int, count: int) -> None:
-        if self.ptr is not NULL:
+        cdef SampleGuard guard
+        if guard.enter(self.access) and self.ptr is not NULL:
             self.ptr.push_gpu_memory(clamp_to_int64_unsigned(value), clamp_to_int64_unsigned(count))
 
     def push_gpu_flops(self, value: int, count: int) -> None:
-        if self.ptr is not NULL:
+        cdef SampleGuard guard
+        if guard.enter(self.access) and self.ptr is not NULL:
             self.ptr.push_gpu_flops(clamp_to_int64_unsigned(value), clamp_to_int64_unsigned(count))
 
     def push_lock_name(self, lock_name: StringType) -> None:
-        if self.ptr is not NULL:
+        cdef SampleGuard guard
+        if guard.enter(self.access) and self.ptr is not NULL:
             call_ddup_push_lock_name(self.ptr, lock_name)
 
     def push_frame(self, name: StringType, filename: StringType, address: int, line: int) -> None:
-        if self.ptr is not NULL:
+        cdef SampleGuard guard
+        if guard.enter(self.access) and self.ptr is not NULL:
             # Customers report `name` and `filename` may be unexpected objects, so sanitize.
             sanitized_name = sanitize_string(name)
             sanitized_filename = sanitize_string(filename)
@@ -560,7 +605,8 @@ cdef class SampleHandle:
         cdef PyObject* frame_obj
         cdef PyFrameObject* frame_ptr
 
-        if self.ptr is not NULL and frame is not None:
+        cdef SampleGuard guard
+        if guard.enter(self.access) and self.ptr is not NULL and frame is not None:
             # Validate that frame is actually a frame object to avoid crashes
             # from invalid casts (e.g., if frame contains a non-frame object)
             if not isinstance(frame, types.FrameType):
@@ -572,7 +618,8 @@ cdef class SampleHandle:
             self.ptr.push_pyframes(frame_ptr)
 
     def push_threadinfo(self, thread_id: int, thread_native_id: int, thread_name: StringType) -> None:
-        if self.ptr is not NULL:
+        cdef SampleGuard guard
+        if guard.enter(self.access) and self.ptr is not NULL:
             thread_id = thread_id if thread_id is not None else 0
             thread_native_id = thread_native_id if thread_native_id is not None else 0
             call_ddup_push_threadinfo(
@@ -583,17 +630,20 @@ cdef class SampleHandle:
             )
 
     def push_task_id(self, task_id: Optional[int]) -> None:
-        if self.ptr is not NULL:
+        cdef SampleGuard guard
+        if guard.enter(self.access) and self.ptr is not NULL:
             if task_id is not None:
                 self.ptr.push_task_id(clamp_to_uint64_unsigned(task_id))
 
     def push_task_name(self, task_name: StringType) -> None:
-        if self.ptr is not NULL:
+        cdef SampleGuard guard
+        if guard.enter(self.access) and self.ptr is not NULL:
             if task_name is not None:
                 call_ddup_push_task_name(self.ptr, task_name)
 
     def push_exceptioninfo(self, exc_type: Union[None, bytes, str, type], count: int) -> None:
-        if self.ptr is not NULL:
+        cdef SampleGuard guard
+        if guard.enter(self.access) and self.ptr is not NULL:
             exc_name = None
             if isinstance(exc_type, type):
                 module = exc_type.__module__
@@ -603,22 +653,26 @@ cdef class SampleHandle:
             call_ddup_push_exceptioninfo(self.ptr, exc_name, clamp_to_uint64_unsigned(count))
 
     def push_exception_message(self, exception_message: StringType) -> None:
-        if self.ptr is NULL:
+        cdef SampleGuard guard
+        if not guard.enter(self.access) or self.ptr is NULL:
             return
         if exception_message is None:
             return
         call_ddup_push_exception_message(self.ptr, exception_message)
 
     def push_class_name(self, class_name: StringType) -> None:
-        if self.ptr is not NULL:
+        cdef SampleGuard guard
+        if guard.enter(self.access) and self.ptr is not NULL:
             call_ddup_push_class_name(self.ptr, class_name)
 
     def push_gpu_device_name(self, device_name: StringType) -> None:
-        if self.ptr is not NULL:
+        cdef SampleGuard guard
+        if guard.enter(self.access) and self.ptr is not NULL:
             call_ddup_push_gpu_device_name(self.ptr, device_name)
 
     def push_span(self, span: Optional[Span] = None) -> None:
-        if self.ptr is NULL:
+        cdef SampleGuard guard
+        if not guard.enter(self.access) or self.ptr is NULL:
             return
         if not span:
             return
@@ -636,17 +690,20 @@ cdef class SampleHandle:
             call_ddup_push_trace_type(self.ptr, local_root_span_type)
 
     def push_monotonic_ns(self, monotonic_ns: int) -> None:
-        if self.ptr is not NULL:
+        cdef SampleGuard guard
+        if guard.enter(self.access) and self.ptr is not NULL:
             self.ptr.push_monotonic_ns(<int64_t>monotonic_ns)
 
     def push_absolute_ns(self, timestamp_ns: int) -> None:
-        if self.ptr is not NULL:
+        cdef SampleGuard guard
+        if guard.enter(self.access) and self.ptr is not NULL:
             self.ptr.push_absolute_ns(<int64_t>timestamp_ns)
 
     def flush_sample(self) -> None:
         # Flushing the sample consumes it.  The user will no longer be able to use
         # this handle after flushing it.
-        if self.ptr is not NULL:
+        cdef SampleGuard guard
+        if guard.enter(self.access) and self.ptr is not NULL:
             self.ptr.flush_sample()
             SampleManager.drop_sample(self.ptr)
             self.ptr = NULL

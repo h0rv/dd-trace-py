@@ -358,9 +358,8 @@ def is_64_bit_python():
     return sys.maxsize > (1 << 32)
 
 
-# _memalloc rejects Py_GIL_DISABLED and echion uses stack references unavailable on 3.14t.
-# Keep the profiler and its dependencies out of tracing-only builds.
-BUILD_PROFILER = not IS_FREE_THREADED and sys.version_info < (3, 16)
+# Only build the exporter and shared helpers on supported free-threaded ABIs.
+BUILD_PROFILER = sys.version_info < (3, 16) and (not IS_FREE_THREADED or sys.version_info >= (3, 14))
 BUILD_NATIVE_PROFILER = BUILD_PROFILER and CURRENT_OS in ("Linux", "Darwin") and is_64_bit_python()
 
 rust_features = ["stats"]
@@ -1880,7 +1879,7 @@ if not IS_PYSTON:
             CMakeExtension("ddtrace.appsec._iast._taint_tracking._native", source_dir=IAST_DIR, optional=False)
         )
 
-    if BUILD_NATIVE_PROFILER:
+    if BUILD_NATIVE_PROFILER and not IS_FREE_THREADED:
         # Memory profiler now uses CMake to support Abseil dependency
         MEMALLOC_DIR = HERE / "ddtrace" / "profiling" / "collector"
         memalloc_cmake_args = []
@@ -1895,6 +1894,7 @@ if not IS_PYSTON:
             )
         )
 
+    if BUILD_NATIVE_PROFILER:
         ext_modules.append(
             CMakeExtension(
                 "ddtrace.internal.datadog.profiling.ddup._ddup",
@@ -1907,6 +1907,7 @@ if not IS_PYSTON:
             )
         )
 
+    if BUILD_NATIVE_PROFILER and not IS_FREE_THREADED:
         ext_modules.append(
             CMakeExtension(
                 "ddtrace.internal.datadog.profiling.stack._stack",
@@ -1954,6 +1955,9 @@ if os.getenv("DD_CYTHONIZE", "1").lower() in ("1", "yes", "on", "true"):
                     sources=["ddtrace/profiling/collector/_task.pyx"],
                     language="c",
                 ),
+            ]
+        if BUILD_PROFILER and not IS_FREE_THREADED:
+            _cython_sources += [
                 CythonExtension(
                     "ddtrace.profiling.collector._exception",
                     sources=["ddtrace/profiling/collector/_exception.pyx"],

@@ -198,6 +198,21 @@ Datadog::Sample::push_pyframes(PyFrameObject* frame)
     // may also set transient local errors while returning usable results.
     PythonErrorRestorer error_restorer;
 
+#ifdef Py_GIL_DISABLED
+    // A strong reference does not pin another thread's executing interpreter
+    // frame. Only walk a frame we can reach from our own active call chain.
+    PyFrameObject* current = PyThreadState_GetFrame(PyThreadState_Get());
+    while (current != nullptr && current != frame) {
+        PyFrameObject* back = PyFrame_GetBack(current);
+        Py_DECREF(current);
+        current = back;
+    }
+    if (current == nullptr) {
+        return;
+    }
+    Py_DECREF(current);
+#endif
+
     bool is_initial_frame = true;
     for (PyFrameObject* f = frame; f != nullptr;) {
         // Early exit optimization: once we've reached the frame limit, stop traversing
