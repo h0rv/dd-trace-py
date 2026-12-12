@@ -56,7 +56,7 @@ def test_free_threaded_armed_profiler_installs_stack_hooks() -> None:
         assert set(threading._installed_thread_hooks) == {"_set_native_id", "_bootstrap_inner"}
         assert not config.memory.enabled and not config.heap.sample_size
         assert not config.pytorch.enabled and not config.native_heap.enabled
-        assert config.lock.enabled and not config.exception.enabled
+        assert config.lock.enabled and config.exception.enabled
     assert not config.enabled
     assert "ddtrace.profiling.collector._memalloc" not in sys.modules
     assert not sys._is_gil_enabled()  # type: ignore[attr-defined]

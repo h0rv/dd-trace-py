@@ -358,7 +358,7 @@ def is_64_bit_python():
     return sys.maxsize > (1 << 32)
 
 
-# Only build the exporter and shared helpers on supported free-threaded ABIs.
+# CPython 3.13t does not have the frame layout used by the free-threaded sampler.
 BUILD_PROFILER = sys.version_info < (3, 16) and (not IS_FREE_THREADED or sys.version_info >= (3, 14))
 BUILD_NATIVE_PROFILER = BUILD_PROFILER and CURRENT_OS in ("Linux", "Darwin") and is_64_bit_python()
 
@@ -1931,7 +1931,6 @@ if not IS_PYSTON:
             )
         )
 
-    if BUILD_NATIVE_PROFILER:
         ext_modules.append(
             CMakeExtension(
                 "ddtrace.internal.datadog.profiling.stack._stack",
@@ -2015,9 +2014,6 @@ if os.getenv("DD_CYTHONIZE", "1").lower() in ("1", "yes", "on", "true"):
                     sources=["ddtrace/profiling/collector/_lock.pyx"],
                     language="c",
                 ),
-            ]
-        if BUILD_PROFILER and not IS_FREE_THREADED:
-            _cython_sources += [
                 CythonExtension(
                     "ddtrace.profiling.collector._exception",
                     sources=["ddtrace/profiling/collector/_exception.pyx"],

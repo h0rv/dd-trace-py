@@ -27,13 +27,13 @@ from ddtrace.internal.telemetry import telemetry_writer
 from ddtrace.internal.telemetry.constants import TELEMETRY_APM_PRODUCT
 from ddtrace.profiling import collector
 from ddtrace.profiling import scheduler
+from ddtrace.profiling.collector import exception
 from ddtrace.profiling.collector import stack
 from ddtrace.profiling.collector import threading
 
 
 _FREE_THREADED = bool(sysconfig.get_config_var("Py_GIL_DISABLED"))
 if TYPE_CHECKING or not _FREE_THREADED:
-    from ddtrace.profiling.collector import exception
     from ddtrace.profiling.collector import memalloc
     from ddtrace.profiling.collector import pytorch
 
@@ -258,7 +258,6 @@ class _ProfilerInstance(service.Service):
         if _FREE_THREADED:
             self._memory_collector_enabled = False
             self._pytorch_collector_enabled = False
-            self._exception_profiling_enabled = False
         self.enable_code_provenance: bool = (
             enable_code_provenance if enable_code_provenance is not None else profiling_config.code_provenance
         )
