@@ -140,7 +140,8 @@ Frame::read(EchionSampler& echion, PyObject* frame_addr, PyObject** prev_addr)
     }
 #endif // PY_VERSION_HEX >= 0x030c0000
 
-    auto compute_lasti = [](uintptr_t instr_addr, uintptr_t code_obj_addr) -> Result<int> {
+    auto compute_lasti = [frame_addr](uintptr_t instr_addr, uintptr_t code_obj_addr) -> Result<int> {
+        (void)frame_addr;
         constexpr uintptr_t code_unit_size = sizeof(_Py_CODEUNIT);
         constexpr uintptr_t code_unit_alignment = alignof(_Py_CODEUNIT);
 
@@ -148,7 +149,32 @@ Frame::read(EchionSampler& echion, PyObject* frame_addr, PyObject** prev_addr)
             return ErrorKind::FrameError;
         }
 
-        const uintptr_t code_start_addr = code_obj_addr + offsetof(PyCodeObject, co_code_adaptive);
+        uintptr_t code_start_addr = code_obj_addr + offsetof(PyCodeObject, co_code_adaptive);
+#if defined(Py_GIL_DISABLED) && PY_VERSION_HEX >= 0x030e0000
+        // Like _PyFrame_GetBytecode, select the *frame's* copy, not the thread's
+        // current index. A suspended coroutine may resume on another thread.
+        PyCodeObject code;
+        const auto index = frame_addr->tlbc_index;
+        if (index < 0 || copy_type(reinterpret_cast<void*>(code_obj_addr), code) ||
+            code.ob_base.ob_base.ob_type != &PyCode_Type || code.ob_base.ob_size <= 0 || code.co_tlbc == nullptr) {
+            return ErrorKind::FrameError;
+        }
+        const uintptr_t array = reinterpret_cast<uintptr_t>(code.co_tlbc);
+        Py_ssize_t count;
+        if (array % alignof(_PyCodeArray) != 0 || copy_type(code.co_tlbc, count) || index >= count) {
+            return ErrorKind::FrameError;
+        }
+        const uintptr_t offset = offsetof(_PyCodeArray, entries) + static_cast<uintptr_t>(index) * sizeof(char*);
+        char* entry;
+        if (array > std::numeric_limits<uintptr_t>::max() - offset ||
+            copy_type(reinterpret_cast<void*>(array + offset), entry) || entry == nullptr) {
+            return ErrorKind::FrameError;
+        }
+        if (index == 0 && reinterpret_cast<uintptr_t>(entry) != code_start_addr) {
+            return ErrorKind::FrameError;
+        }
+        code_start_addr = reinterpret_cast<uintptr_t>(entry);
+#endif
         if ((code_start_addr % code_unit_alignment) != 0) {
             return ErrorKind::FrameError;
         }
@@ -163,6 +189,11 @@ Frame::read(EchionSampler& echion, PyObject* frame_addr, PyObject** prev_addr)
         }
 
         const uintptr_t lasti_index = delta / code_unit_size;
+#if defined(Py_GIL_DISABLED) && PY_VERSION_HEX >= 0x030e0000
+        if (lasti_index >= static_cast<uintptr_t>(code.ob_base.ob_size)) {
+            return ErrorKind::FrameError;
+        }
+#endif
         if (lasti_index > static_cast<uintptr_t>(std::numeric_limits<int>::max())) {
             return ErrorKind::FrameError;
         }

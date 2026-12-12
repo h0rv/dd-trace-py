@@ -16,7 +16,10 @@ for_each_interp(_PyRuntimeState* runtime, const std::function<void(InterpreterIn
     // enough for realistic use cases (most applications use 1 interpreter).
     const size_t MAX_INTERPRETERS = 256;
 
-    char* interp_addr = reinterpret_cast<char*>(runtime->interpreters.head);
+    char* interp_addr;
+    if (copy_type(&runtime->interpreters.head, interp_addr)) {
+        return false;
+    }
 
     // CPython prepends each new interpreter to the list and assigns its id from an increasing counter, so ids
     // strictly decrease from head to tail (the main interpreter, id 0). A torn read that links back to any

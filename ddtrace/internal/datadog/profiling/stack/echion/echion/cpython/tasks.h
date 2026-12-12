@@ -19,6 +19,7 @@
 #include <internal/pycore_llist.h>
 #include <internal/pycore_stackref.h>
 #include <opcode.h>
+#include <profiling_helpers/frame_accessors.h>
 #elif PY_VERSION_HEX >= 0x030d0000
 #include <opcode.h>
 #else
@@ -309,10 +310,13 @@ extern "C"
     static_assert(FRAME_SUSPENDED_YIELD_FROM_LOCKED == 3,
                   "FRAME_SUSPENDED_YIELD_FROM_LOCKED must exist on 3.15 GIL and free-threaded");
 
+#endif
+
+#if PY_VERSION_HEX >= 0x030e0000
     inline PyObject* PyGen_yf(PyGenObject* gen, PyObject* frame_addr)
     {
         if (gen->gi_frame_state != FRAME_SUSPENDED_YIELD_FROM
-#ifdef Py_GIL_DISABLED
+#if defined(Py_GIL_DISABLED) && PY_VERSION_HEX >= 0x030f0000
             && gen->gi_frame_state != FRAME_SUSPENDED_YIELD_FROM_LOCKED
 #endif
         ) {
@@ -325,93 +329,26 @@ extern "C"
         }
 
         PyCodeObject code;
-        auto code_addr = reinterpret_cast<PyCodeObject*>(BITS_TO_PTR_MASKED(frame.f_executable));
-        if (copy_type(code_addr, code)) {
+        auto* code_addr = DataDog::get_code_from_frame(&frame);
+        if (code_addr == nullptr || copy_type(code_addr, code) || code.co_nlocalsplus < 0) {
             return nullptr;
         }
 
-        uintptr_t frame_addr_uint = reinterpret_cast<uintptr_t>(frame_addr);
-        uintptr_t localsplus_addr = frame_addr_uint + offsetof(_PyInterpreterFrame, localsplus);
-        uintptr_t stackbase_addr = localsplus_addr + code.co_nlocalsplus * sizeof(_PyStackRef);
-
-        uintptr_t stackpointer_addr = reinterpret_cast<uintptr_t>(frame.stackpointer);
-        if (stackpointer_addr <= stackbase_addr) {
-            return nullptr;
-        }
-
-        // The awaited object is at stackpointer[-2], so the stack must hold at
-        // least two entries for the read below to be in bounds.
-        int stacktop = static_cast<int>((stackpointer_addr - stackbase_addr) / sizeof(_PyStackRef));
-        if (stacktop < 2 || stacktop > MAX_STACK_SIZE) {
+        constexpr uintptr_t depth = PY_VERSION_HEX >= 0x030f0000 ? 2 : 1;
+        const uintptr_t base = reinterpret_cast<uintptr_t>(frame_addr);
+        const uintptr_t top = reinterpret_cast<uintptr_t>(frame.stackpointer);
+        const uintptr_t stack_offset =
+          offsetof(_PyInterpreterFrame, localsplus) + static_cast<uintptr_t>(code.co_nlocalsplus) * sizeof(_PyStackRef);
+        if (top <= base || top % alignof(_PyStackRef) != 0 || top - base < stack_offset + depth * sizeof(_PyStackRef) ||
+            top - base - stack_offset > MAX_STACK_SIZE * sizeof(_PyStackRef)) {
             return nullptr;
         }
 
         _PyStackRef awaited_ref;
-        if (copy_type(reinterpret_cast<void*>(stackpointer_addr - 2 * sizeof(_PyStackRef)), awaited_ref)) {
+        if (copy_type(reinterpret_cast<void*>(top - depth * sizeof(_PyStackRef)), awaited_ref)) {
             return nullptr;
         }
-
-        return BITS_TO_PTR_MASKED(awaited_ref);
-    }
-
-#elif PY_VERSION_HEX >= 0x030e0000
-    // Python 3.14: Use stackpointer and _PyStackRef
-
-    inline PyObject* PyGen_yf(PyGenObject* gen, PyObject* frame_addr)
-    {
-        if (gen->gi_frame_state != FRAME_SUSPENDED_YIELD_FROM) {
-            return nullptr;
-        }
-
-        _PyInterpreterFrame frame;
-        if (copy_type(frame_addr, frame)) {
-            return nullptr;
-        }
-
-        // CPython asserts the following:
-        // assert(f->stackpointer >  f->localsplus + _PyFrame_GetCode(f)->co_nlocalsplus);
-        // assert(!PyStackRef_IsNull(f->stackpointer[-1]));
-
-        // Though we have to pay the price of copying the code object, we need
-        // to do this to catch the case where the stack is empty, as accessing
-        // frame.stackpointer[-1] would be an undefined behavior.
-        // This is necessary as frame.stacktop is removed in 3.14.
-        PyCodeObject code;
-        auto code_addr = reinterpret_cast<PyCodeObject*>(BITS_TO_PTR_MASKED(frame.f_executable));
-        if (copy_type(code_addr, code)) {
-            return nullptr;
-        }
-
-        uintptr_t frame_addr_uint = reinterpret_cast<uintptr_t>(frame_addr);
-        uintptr_t localsplus_addr = frame_addr_uint + offsetof(_PyInterpreterFrame, localsplus);
-        // This computes f->localsplus + code.co_nlocalsplus.
-        uintptr_t stackbase_addr = localsplus_addr + code.co_nlocalsplus * sizeof(_PyStackRef);
-
-        uintptr_t stackpointer_addr = reinterpret_cast<uintptr_t>(frame.stackpointer);
-        // We want stackpointer_addr to be greater than the stackbase_addr,
-        // that is, the stack is not empty.
-        if (stackpointer_addr <= stackbase_addr) {
-            return nullptr;
-        }
-
-        // We can also calculate stacktop and check that it is within a reasonable range.
-        // Similar to 3.13's stacktop check below.
-        int stacktop = (int)((stackpointer_addr - stackbase_addr) / sizeof(_PyStackRef));
-
-        if (stacktop < 1 || stacktop > MAX_STACK_SIZE) {
-            return nullptr;
-        }
-
-        // Read the top of stack directly from remote memory
-        // This is equivalent to CPython's frame.stackpointer[-1].
-        _PyStackRef top_ref;
-        if (copy_type(reinterpret_cast<void*>(stackpointer_addr - sizeof(_PyStackRef)), top_ref)) {
-            return nullptr;
-        }
-
-        // Extract PyObject* from _PyStackRef.bits
-        // Per Python 3.14 release notes (gh-123923): clear LSB to recover PyObject* pointer
-        return BITS_TO_PTR_MASKED(top_ref);
+        return DataDog::stackref_object(awaited_ref);
     }
 
 #elif PY_VERSION_HEX >= 0x030d0000

@@ -2,6 +2,7 @@
 #include <cstring>
 
 #include <climits>
+#include <pyconfig.h>
 
 #if defined PL_DARWIN
 #include <mach-o/dyld.h>
@@ -16,11 +17,17 @@
 static bool
 fast_copy_env_disabled()
 {
+#ifdef Py_GIL_DISABLED
+    // Concurrent interpreter writes make even a fault-protected memcpy a data
+    // race. Use the kernel to snapshot memory, including during warmup.
+    return true;
+#else
     const char* val = getenv("_DD_PROFILING_STACK_FAST_COPY");
     if (val == nullptr) {
         return false;
     }
     return strcmp(val, "0") == 0 || strcmp(val, "false") == 0 || strcmp(val, "False") == 0;
+#endif
 }
 
 // Checks whether Python is running as an embedded interpreter by checking

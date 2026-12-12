@@ -137,7 +137,10 @@ If an error stops it, it stores the error, and `StackCollector.snapshot()` logs 
 **The sampler reads interpreter memory with checked copies.**
 Other threads change this memory while the sampler reads it, so a read can hit an unmapped page.
 `copy_memory` (`stack/echion/echion/vm.h`) uses `process_vm_readv` on Linux and `mach_vm_read_overwrite` on macOS.
-It can also use a faster `memcpy` ("fast copy"), with a SIGSEGV/SIGBUS handler that recovers from a bad read.
+Free threaded CPython 3.14 and 3.15 always use these system calls. A signal handler cannot prevent a data race when another thread writes to memory during `memcpy`.
+The sampler uses each frame's bytecode index to find the copy of the instructions that the frame ran. A coroutine can resume on a different thread, so using the current thread's index can give the wrong line number.
+
+On builds with the GIL, the sampler can also use a faster `memcpy` ("fast copy"), with a SIGSEGV/SIGBUS handler that recovers from a bad read.
 If another library replaces those signal handlers, it goes back to the system call.
 `ddtrace/profiling/_faulthandler.py` wraps `faulthandler.enable()` and `faulthandler.disable()`, and pauses the sampler while it puts our handler back.
 

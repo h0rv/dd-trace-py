@@ -131,8 +131,7 @@ static constexpr size_t kCodeOff = sizeof(_PyInterpreterFrame) + 8 * sizeof(_PyS
 static constexpr size_t kImageSize = kCodeOff + sizeof(PyCodeObject) + 8 * sizeof(_PyStackRef);
 
 // The awaited object itself is never dereferenced, so it can sit outside the
-// image. Its low bits must be clear: PyGen_yf returns BITS_TO_PTR_MASKED(slot),
-// which strips the stackref tag bit(s).
+// image. Its low bits must be clear so tests can add the stack reference tags.
 static constexpr uintptr_t kAwaitedAddr = kRemoteBase + 0x01000000ULL;
 
 static void
@@ -203,13 +202,17 @@ TEST(PyGenYf315AwaitStack, TopSlotMasksToNull)
 {
     // Pins the property the fix rests on: the pre-3.15 stackpointer[-1] read
     // lands on PyStackRef_NULL, which masks to nullptr, so the await chain would
-    // truncate at the outermost coroutine. This mirrors BITS_TO_PTR_MASKED
-    // without expanding it here, since its C-style cast trips -Wold-style-cast
-    // outside the SYSTEM-included echion/CPython headers.
-    _PyStackRef null_ref = PyStackRef_NULL;
-    uintptr_t bits = 0;
-    std::memcpy(&bits, &null_ref, sizeof(bits));
-    EXPECT_EQ(bits & ~static_cast<uintptr_t>(Py_TAG_REFCNT), uintptr_t{ 0 });
+    // truncate at the outermost coroutine.
+    EXPECT_EQ(DataDog::stackref_object(PyStackRef_NULL), nullptr);
+}
+
+TEST(PyGenYf315AwaitStack, RejectsNonObjectTags)
+{
+    for (uintptr_t tag = 2; tag < alignof(PyObject); ++tag) {
+        _PyStackRef ref{};
+        ref.bits = kAwaitedAddr | tag;
+        EXPECT_EQ(DataDog::stackref_object(ref), nullptr);
+    }
 }
 
 TEST(PyGenYf315AwaitStack, ReturnsAwaitedObjectFromSecondFromTopSlot)
@@ -233,6 +236,18 @@ TEST(PyGenYf315AwaitStack, ReadsSecondFromTopRegardlessOfStackDepth)
     auto gen = make_fake_gen(FRAME_SUSPENDED_YIELD_FROM);
     EXPECT_EQ(reinterpret_cast<uintptr_t>(PyGen_yf(&gen, fake_frame_addr())), kAwaitedAddr);
 }
+
+#ifdef Py_GIL_DISABLED
+TEST(PyGenYf315AwaitStack, LockedSuspensionDecodesTaggedObjects)
+{
+    auto data = make_await_image(2);
+    poke_word(data, kFrameOff + offsetof(_PyInterpreterFrame, f_executable), (kRemoteBase + kCodeOff) | Py_TAG_REFCNT);
+    poke_word(data, kFrameOff + offsetof(_PyInterpreterFrame, localsplus), kAwaitedAddr | Py_TAG_REFCNT);
+    AttachedImage image(std::move(data));
+    auto gen = make_fake_gen(FRAME_SUSPENDED_YIELD_FROM_LOCKED);
+    EXPECT_EQ(reinterpret_cast<uintptr_t>(PyGen_yf(&gen, fake_frame_addr())), kAwaitedAddr);
+}
+#endif
 
 TEST(PyGenYf315AwaitStack, RejectsStackTooShortForAwaitedSlot)
 {

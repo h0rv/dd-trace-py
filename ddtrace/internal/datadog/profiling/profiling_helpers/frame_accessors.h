@@ -24,7 +24,23 @@
 
 #include <cstdint>
 
+#if PY_VERSION_HEX >= 0x030e0000
+#include <internal/pycore_stackref.h>
+#endif
+
 namespace DataDog {
+
+#if PY_VERSION_HEX >= 0x030e0000
+// Decode only object references. The low bit denotes deferred references on 3.14t
+// and borrowed/immortal references on other builds. An integer, error or invalid
+// tag must not become a plausible address. Never dereference a copied reference.
+inline PyObject*
+stackref_object(_PyStackRef ref)
+{
+    const uintptr_t address = ref.bits & ~static_cast<uintptr_t>(Py_TAG_REFCNT);
+    return address % alignof(PyObject) == 0 ? reinterpret_cast<PyObject*>(address) : nullptr;
+}
+#endif
 
 /* Return the innermost interpreter frame from the thread state.
  * Returns a borrowed frame pointer (no reference created). */
@@ -63,13 +79,7 @@ inline PyCodeObject*
 get_code_from_frame(py_frame_t* frame)
 {
 #if PY_VERSION_HEX >= 0x030e0000
-    /* Python 3.14+: f_executable is a _PyStackRef (tagged pointer).
-     * Clear the tag bits to recover the PyObject* pointer.
-     * Masking with ~7 (clearing 3 lowest bits) safely covers all
-     * configs (debug, free-threading, release), since PyObject* is
-     * always aligned to at least 8 bytes. */
-    return reinterpret_cast<PyCodeObject*>(static_cast<uintptr_t>(frame->f_executable.bits) &
-                                           ~static_cast<uintptr_t>(7));
+    return reinterpret_cast<PyCodeObject*>(stackref_object(frame->f_executable));
 #elif PY_VERSION_HEX >= 0x030d0000
     /* Python 3.13: f_executable is an untagged PyObject*. */
     return reinterpret_cast<PyCodeObject*>(frame->f_executable);
