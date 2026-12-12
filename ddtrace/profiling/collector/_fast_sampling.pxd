@@ -13,3 +13,4 @@ cdef extern from "_sampling_gap.h":
 cdef class GeometricSampler:
     cdef dd_sampling_rng_t _rng
     cpdef uint64_t sample(self, double mean)
+    cdef uint64_t draw(self, double mean) noexcept
