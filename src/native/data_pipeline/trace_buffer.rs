@@ -30,7 +30,6 @@ use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 
 use super::TraceExporterBuilderPy;
-use crate::py_lock::with_ref;
 use crate::py_string::{PyBackedString, PyTraceData};
 use crate::shared_runtime::SharedRuntimePy;
 use crate::span::wire::build_wire_span;
@@ -331,9 +330,7 @@ impl TraceBufferPy {
             };
             // with_ref fails if this thread already borrows the span mutably, or once the
             // free-threaded wait limit is reached. The span is then skipped.
-            let Ok(wire_span) =
-                with_ref(span, |span| build_wire_span(py, span, dd_origin.as_ref()))
-            else {
+            let Ok(wire_span) = build_wire_span(py, span, dd_origin.as_ref()) else {
                 skipped += 1;
                 continue;
             };

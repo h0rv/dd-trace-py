@@ -8,7 +8,7 @@ use pyo3::types::{
     PyAnyMethods as _, PyBytes, PyBytesMethods as _, PyDictMethods as _, PyListMethods as _,
     PyString,
 };
-use pyo3::{Bound, Py, PyAny, Python};
+use pyo3::{Bound, Py, PyAny, PyResult, Python};
 use std::collections::HashMap;
 
 use libdd_trace_utils::span::v04::{
@@ -18,6 +18,7 @@ use libdd_trace_utils::span::SpanText as _;
 
 use super::attributes::AttributeValue;
 use super::SpanData;
+use crate::py_lock::with_ref;
 use crate::py_string::{Bytes, PyBackedString, PyTraceData};
 
 /// Wire key for the trace-level origin tag. Mirrors `_ORIGIN_KEY` in
@@ -126,9 +127,37 @@ fn pack_meta_struct_value(py: Python<'_>, obj: &Bound<'_, PyAny>) -> Option<Byte
 /// `_dd.origin` into every span, because the attribute store only carries it on the chunk-root span.
 /// It is not truncated: it is an internal reserved tag, exempt from the user-tag length cap.
 ///
-/// This function never raises. It skips a key or value with no valid UTF-8 form, and a meta_struct
-/// value that the packer rejects. One lost attribute costs less than one lost span.
+/// Only borrowing the span can fail. Skip invalid UTF-8 or rejected meta_struct values.
 pub(crate) fn build_wire_span(
+    py: Python<'_>,
+    span: &Bound<'_, SpanData>,
+    dd_origin: Option<&PyBackedString>,
+) -> PyResult<Span<PyTraceData>> {
+    let (mut out, meta_struct) = with_ref(span, |span| {
+        (
+            project_span(py, span, dd_origin),
+            span.meta_struct.as_ref().map(|d| d.clone_ref(py)),
+        )
+    })?;
+    if let Some(meta_struct) = meta_struct {
+        pack_meta_struct(py, meta_struct.bind(py), &mut out);
+    }
+    // Certify each wire map as deduped, so the exporter's `dedup()` is a no-op and drops its per-map
+    // HashSet. `attributes` is a map, so one key holds one value and the variant picks exactly one
+    // wire map. The reserved-key skips below keep user tags off the injected key. meta_struct keys
+    // come from a Python dict.
+    //
+    // One accepted exception: truncation is not injective, so two keys longer than
+    // MAX_SPAN_META_VALUE_LEN that differ only past the cut point collapse to one key, and the map
+    // then carries it twice. A 25000-character tag key is already pathological, so that case does not
+    // justify a dedup scan of every span.
+    out.meta.mark_deduped();
+    out.metrics.mark_deduped();
+    out.meta_struct.mark_deduped();
+    Ok(out)
+}
+
+fn project_span(
     py: Python<'_>,
     span: &SpanData,
     dd_origin: Option<&PyBackedString>,
@@ -197,41 +226,30 @@ pub(crate) fn build_wire_span(
         );
     }
 
-    // meta_struct: `items()` snapshots the dict first. The packer calls back into Python, and a
-    // callback that mutates the dict during a live `PyDict_Next` makes PyO3 panic, which reaches
-    // Python as a PanicException that `except Exception` does not catch.
-    if let Some(meta_struct) = &span.meta_struct {
-        for item in meta_struct.bind(py).items().iter() {
-            let Ok((k, v)) = item.extract::<(Bound<'_, PyAny>, Bound<'_, PyAny>)>() else {
-                continue;
-            };
-            let Ok(key) = k.cast::<PyString>() else {
-                continue;
-            };
-            let Ok(wire_key) = PyBackedString::try_from(key.clone()) else {
-                continue;
-            };
-            let Some(packed) = pack_meta_struct_value(py, &v) else {
-                continue;
-            };
-            out.meta_struct.insert(wire_str(py, wire_key), packed);
-        }
-    }
-
-    // Certify each wire map as deduped, so the exporter's `dedup()` is a no-op and drops its per-map
-    // HashSet. `attributes` is a map, so one key holds one value and the variant picks exactly one
-    // wire map. The reserved-key skips above keep user tags off the injected key. meta_struct keys
-    // come from a Python dict.
-    //
-    // One accepted exception: truncation is not injective, so two keys longer than
-    // MAX_SPAN_META_VALUE_LEN that differ only past the cut point collapse to one key, and the map
-    // then carries it twice. A 25000-character tag key is already pathological, so that case does not
-    // justify a dedup scan of every span.
-    out.meta.mark_deduped();
-    out.metrics.mark_deduped();
-    out.meta_struct.mark_deduped();
-
     out
+}
+
+fn pack_meta_struct(
+    py: Python<'_>,
+    meta_struct: &Bound<'_, pyo3::types::PyDict>,
+    out: &mut Span<PyTraceData>,
+) {
+    // Snapshot before calling the Python packer, outside the SpanData borrow.
+    for item in meta_struct.items().iter() {
+        let Ok((k, v)) = item.extract::<(Bound<'_, PyAny>, Bound<'_, PyAny>)>() else {
+            continue;
+        };
+        let Ok(key) = k.cast::<PyString>() else {
+            continue;
+        };
+        let Ok(wire_key) = PyBackedString::try_from(key.clone()) else {
+            continue;
+        };
+        let Some(packed) = pack_meta_struct_value(py, &v) else {
+            continue;
+        };
+        out.meta_struct.insert(wire_str(py, wire_key), packed);
+    }
 }
 
 /// Project one span link, truncating every string field.

@@ -1,12 +1,12 @@
 # cython: freethreading_compatible=True
 from cpython cimport *
-from cpython.bytearray cimport PyByteArray_CheckExact
+from cpython.bytearray cimport PyByteArray_Check, PyByteArray_CheckExact
 from libc cimport stdint
 from libc.string cimport strlen
 
 from json import dumps as json_dumps
-import threading
 
+from . import locks
 from ._utils cimport PyBytesLike_Check
 
 
@@ -33,6 +33,9 @@ DEF MSGPACK_STRING_TABLE_LENGTH_PREFIX_SIZE = 6
 
 cdef object log = get_logger(__name__)
 
+
+cdef extern from *:
+    bint FREE_THREADED "CYTHON_COMPILING_IN_CPYTHON_FREETHREADING"
 
 cdef extern from "Python.h":
     const char* PyUnicode_AsUTF8(object o)
@@ -149,6 +152,8 @@ cdef inline int pack_text(msgpack_packer *pk, object text) except? -1:
         return msgpack_pack_nil(pk)
 
     if PyBytesLike_Check(text):
+        if FREE_THREADED and PyByteArray_Check(text):
+            text = bytes(text)
         L = len(text)
         if L > MAX_SPAN_META_VALUE_LEN:
             text = truncate_string(text)
@@ -181,8 +186,10 @@ cdef inline int pack_text(msgpack_packer *pk, object text) except? -1:
 cdef class StringTable(object):
     cdef dict _table
     cdef stdint.uint32_t _next_id
+    cdef object _lock
 
     def __init__(self):
+        self._lock = locks.RLock()
         self._table = {"": 0}
         self.insert("")
         self._next_id = 1
@@ -197,11 +204,9 @@ cdef class StringTable(object):
         if string is None:
             return 0
 
-        ret = PyDict_Contains(self._table, string)
-        if ret == -1:
-            return ret
-        if ret:
-            return PyLong_AsLong(<object>PyDict_GetItem(self._table, string))
+        existing = self._table.get(string)
+        if existing is not None:
+            return existing
 
         _id = self._next_id
         ret = PyDict_SetItem(self._table, string, PyLong_FromLong(_id))
@@ -212,7 +217,9 @@ cdef class StringTable(object):
         return _id
 
     cpdef stdint.uint32_t index(self, object string) except? -1:
-        return self._index(string)
+        # The encoder calls _index directly under its own lock. Standalone callers do not.
+        with self._lock:
+            return self._index(string)
 
     cdef reset(self):
         PyDict_Clear(self._table)
@@ -221,7 +228,8 @@ cdef class StringTable(object):
         self._next_id = 1
 
     def __len__(self):
-        return PyLong_FromLong(self._next_id)
+        with self._lock:
+            return PyLong_FromLong(self._next_id)
 
     def __contains__(self, object string):
         return PyBool_FromLong(PyDict_Contains(self._table, string))
@@ -246,7 +254,6 @@ cdef class MsgpackStringTable(StringTable):
     cdef int max_size
     cdef int _sp_len
     cdef stdint.uint32_t _sp_id
-    cdef object _lock
     cdef size_t _reset_size
 
     def __init__(self, max_size):
@@ -257,7 +264,6 @@ cdef class MsgpackStringTable(StringTable):
         self.max_size = max_size
         self.pk.length = MSGPACK_STRING_TABLE_LENGTH_PREFIX_SIZE
         self._sp_len = 0
-        self._lock = threading.RLock()
         super(MsgpackStringTable, self).__init__()
 
         self.index(ORIGIN_KEY)
@@ -372,7 +378,7 @@ cdef class BufferedEncoder(object):
     def __cinit__(self, size_t max_size, size_t max_item_size):
         self.max_size = max_size
         self.max_item_size = max_item_size
-        self._lock = threading.Lock()
+        self._lock = locks.Lock()
 
     # ---- Abstract methods ----
 
@@ -444,7 +450,7 @@ cdef class MsgpackEncoderBase(BufferedEncoder):
         self.max_size = max_size
         self.pk.buf_size = buf_size
         self.max_item_size = max_item_size if max_item_size < max_size else max_size
-        self._lock = threading.RLock()
+        self._lock = locks.RLock()
         self._reset_buffer()
 
     def __dealloc__(self):
@@ -452,7 +458,8 @@ cdef class MsgpackEncoderBase(BufferedEncoder):
         self.pk.buf = NULL
 
     def __len__(self):  # TODO: Use a better name?
-        return self._count
+        with self._lock:
+            return self._count
 
     cpdef _decode(self, data):
         import msgpack
@@ -938,6 +945,8 @@ cdef class MsgpackEncoderV04(MsgpackEncoderBase):
                     return ret
 
                 _meta_struct = span._get_meta_structs()
+                if FREE_THREADED:
+                    _meta_struct = _meta_struct.copy()
                 ret = msgpack_pack_map(&self.pk, len(_meta_struct))
                 if ret != 0:
                     return ret
@@ -1230,9 +1239,12 @@ cdef class Packer(object):
     cdef object _berrors
     cdef const char *encoding
     cdef const char *unicode_errors
+    cdef object _lock
 
     def __cinit__(self):
         cdef int buf_size = 1024*1024
+        if FREE_THREADED:
+            self._lock = locks.Lock()
         self.pk.buf = <char*> PyMem_Malloc(buf_size)
         if self.pk.buf == NULL:
             raise MemoryError("Unable to allocate internal buffer.")
@@ -1287,6 +1299,8 @@ cdef class Packer(object):
                 dval = o
                 ret = msgpack_pack_double(&self.pk, dval)
             elif PyBytesLike_CheckExact(o):
+                if FREE_THREADED and PyByteArray_CheckExact(o):
+                    o = bytes(o)
                 L = len(o)
                 if L > ITEM_LIMIT:
                     PyErr_Format(ValueError, b"%.200s object is too large", Py_TYPE(o).tp_name)
@@ -1311,7 +1325,8 @@ cdef class Packer(object):
                         rawval = o
                         ret = msgpack_pack_raw_body(&self.pk, rawval, L)
             elif PyDict_CheckExact(o):
-                d = <dict>o
+                # The length prefix and the entries must describe the same snapshot.
+                d = (<dict>o).copy() if FREE_THREADED else <dict>o
                 L = len(d)
                 if L > ITEM_LIMIT:
                     o = f"Dictionary is too large {L}"
@@ -1326,7 +1341,9 @@ cdef class Packer(object):
                         if ret != 0:
                             break
             elif PyList_CheckExact(o):
-                L = Py_SIZE(o)
+                if FREE_THREADED:
+                    o = (<list>o).copy()
+                L = len(o)
                 if L > ITEM_LIMIT:
                     o = f"List is too large {L}"
                     continue
@@ -1347,6 +1364,18 @@ cdef class Packer(object):
             return ret
 
     cpdef pack(self, object obj):
+        if FREE_THREADED:
+            # A default callback may pack again. Do not wait for the outer call
+            # or let a nested call reset its buffer.
+            if not self._lock.acquire(False):
+                return Packer(self._default).pack(obj)
+            try:
+                return self._pack_bytes(obj)
+            finally:
+                self._lock.release()
+        return self._pack_bytes(obj)
+
+    cdef _pack_bytes(self, object obj):
         cdef int ret
         try:
             ret = self._pack(obj)
@@ -1364,6 +1393,13 @@ cdef class Packer(object):
 
     def bytes(self):
         """Return internal buffer contents as bytes object"""
+        if FREE_THREADED:
+            if not self._lock.acquire(False):
+                return b""  # A partial message is not a valid result.
+            try:
+                return PyBytes_FromStringAndSize(self.pk.buf, self.pk.length)
+            finally:
+                self._lock.release()
         return PyBytes_FromStringAndSize(self.pk.buf, self.pk.length)
 
 
