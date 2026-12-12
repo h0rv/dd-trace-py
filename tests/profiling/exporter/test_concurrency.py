@@ -51,7 +51,45 @@ def test_thread_identity_during_churn() -> None:
         with ThreadPoolExecutor(max_workers=1) as pool:
             worker = pool.submit(check).result()
         # This ID may already have been recycled by another parallel test.
-        assert _threading.get_thread_by_id(worker.ident) is not worker
+        tid = worker.ident
+        assert tid is not None
+        assert _threading.get_thread_by_id(tid) is not worker
+
+
+@pytest.mark.subprocess(env={"PYTHONWARNINGS": "ignore::DeprecationWarning"})
+def test_inherited_handle_cannot_export_parent_dictionary_ids() -> None:
+    import os
+    from tempfile import TemporaryDirectory
+
+    from ddtrace.internal.datadog.profiling import ddup
+    from tests.profiling.collector.pprof_utils import parse_newest_profile
+
+    with TemporaryDirectory() as directory:
+        prefix = os.path.join(directory, "samples")
+        ddup.config(output_filename=prefix)
+        parent = ddup.SampleHandle()
+        parent.push_frame("parent_only", "example.py", 0, 1)
+        parent.push_walltime(1, 1)
+        pid = os.fork()
+        if pid == 0:
+            parent.flush_sample()
+            child = ddup.SampleHandle()
+            child.push_frame("child_only", "example.py", 0, 2)
+            child.push_walltime(1, 1)
+            child.flush_sample()
+            ddup.upload(enable_code_provenance=False)
+            os._exit(0)
+
+        assert os.waitpid(pid, 0) == (pid, 0)
+        parent.flush_sample()
+        ddup.upload(enable_code_provenance=False)
+        for process, expected, absent in (
+            (pid, "child_only", "parent_only"),
+            (os.getpid(), "parent_only", "child_only"),
+        ):
+            profile = parse_newest_profile(f"{prefix}.{process}")
+            assert expected in profile.string_table
+            assert absent not in profile.string_table
 
 
 def test_parallel_export_windows() -> None:
