@@ -1,9 +1,16 @@
+# cython: freethreading_compatible=True
 # Generic msgpack packer for basic Python types.
 #
 # DEV: This module must not import anything from ddtrace: it is meant to be built outside of
 # dd-trace-py (as part of the ddtrace-native package). Trace-specific encoders live in _encoding.
+from _thread import allocate_lock
+
 from cpython cimport *
 from cpython.bytearray cimport PyByteArray_CheckExact
+
+
+cdef extern from *:
+    bint FREE_THREADED "CYTHON_COMPILING_IN_CPYTHON_FREETHREADING"
 
 
 cdef extern from "pack.h":
@@ -52,9 +59,12 @@ cdef class Packer(object):
     cdef object _berrors
     cdef const char *encoding
     cdef const char *unicode_errors
+    cdef object _lock
 
     def __cinit__(self):
         cdef int buf_size = 1024*1024
+        if FREE_THREADED:
+            self._lock = allocate_lock()
         self.pk.buf = <char*> PyMem_Malloc(buf_size)
         if self.pk.buf == NULL:
             raise MemoryError("Unable to allocate internal buffer.")
@@ -109,6 +119,8 @@ cdef class Packer(object):
                 dval = o
                 ret = msgpack_pack_double(&self.pk, dval)
             elif PyBytesLike_CheckExact(o):
+                if FREE_THREADED and PyByteArray_CheckExact(o):
+                    o = bytes(o)
                 L = len(o)
                 if L > ITEM_LIMIT:
                     PyErr_Format(ValueError, b"%.200s object is too large", Py_TYPE(o).tp_name)
@@ -133,7 +145,8 @@ cdef class Packer(object):
                         rawval = o
                         ret = msgpack_pack_raw_body(&self.pk, rawval, L)
             elif PyDict_CheckExact(o):
-                d = <dict>o
+                # The length prefix and the entries must describe the same snapshot.
+                d = (<dict>o).copy() if FREE_THREADED else <dict>o
                 L = len(d)
                 if L > ITEM_LIMIT:
                     o = f"Dictionary is too large {L}"
@@ -148,7 +161,9 @@ cdef class Packer(object):
                         if ret != 0:
                             break
             elif PyList_CheckExact(o):
-                L = Py_SIZE(o)
+                if FREE_THREADED:
+                    o = (<list>o).copy()
+                L = len(o)
                 if L > ITEM_LIMIT:
                     o = f"List is too large {L}"
                     continue
@@ -169,6 +184,18 @@ cdef class Packer(object):
             return ret
 
     cpdef pack(self, object obj):
+        if FREE_THREADED:
+            # A default callback may pack again. Do not wait for the outer call
+            # or let a nested call reset its buffer.
+            if not self._lock.acquire(False):
+                return Packer(self._default).pack(obj)
+            try:
+                return self._pack_bytes(obj)
+            finally:
+                self._lock.release()
+        return self._pack_bytes(obj)
+
+    cdef _pack_bytes(self, object obj):
         cdef int ret
         try:
             ret = self._pack(obj)
@@ -186,6 +213,13 @@ cdef class Packer(object):
 
     def bytes(self):
         """Return internal buffer contents as bytes object"""
+        if FREE_THREADED:
+            if not self._lock.acquire(False):
+                return b""  # A partial message is not a valid result.
+            try:
+                return PyBytes_FromStringAndSize(self.pk.buf, self.pk.length)
+            finally:
+                self._lock.release()
         return PyBytes_FromStringAndSize(self.pk.buf, self.pk.length)
 
 

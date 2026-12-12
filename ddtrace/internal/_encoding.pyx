@@ -1,11 +1,12 @@
 # cython: freethreading_compatible=True
 from cpython cimport *
+from cpython.bytearray cimport PyByteArray_Check
 from libc cimport stdint
 from libc.string cimport strlen
 
 from json import dumps as json_dumps
-import threading
 
+from . import locks
 from ._utils cimport PyBytesLike_Check
 
 # Do not use an absolute import here Cython<3.0.0 will
@@ -31,6 +32,9 @@ DEF MSGPACK_STRING_TABLE_LENGTH_PREFIX_SIZE = 6
 
 cdef object log = get_logger(__name__)
 
+
+cdef extern from *:
+    bint FREE_THREADED "CYTHON_COMPILING_IN_CPYTHON_FREETHREADING"
 
 cdef extern from "Python.h":
     const char* PyUnicode_AsUTF8(object o)
@@ -143,6 +147,8 @@ cdef inline int pack_text(msgpack_packer *pk, object text) except? -1:
         return msgpack_pack_nil(pk)
 
     if PyBytesLike_Check(text):
+        if FREE_THREADED and PyByteArray_Check(text):
+            text = bytes(text)
         L = len(text)
         if L > MAX_SPAN_META_VALUE_LEN:
             text = truncate_string(text)
@@ -175,8 +181,10 @@ cdef inline int pack_text(msgpack_packer *pk, object text) except? -1:
 cdef class StringTable(object):
     cdef dict _table
     cdef stdint.uint32_t _next_id
+    cdef object _lock
 
     def __init__(self):
+        self._lock = locks.RLock()
         self._table = {"": 0}
         self.insert("")
         self._next_id = 1
@@ -191,11 +199,9 @@ cdef class StringTable(object):
         if string is None:
             return 0
 
-        ret = PyDict_Contains(self._table, string)
-        if ret == -1:
-            return ret
-        if ret:
-            return PyLong_AsLong(<object>PyDict_GetItem(self._table, string))
+        existing = self._table.get(string)
+        if existing is not None:
+            return existing
 
         _id = self._next_id
         ret = PyDict_SetItem(self._table, string, PyLong_FromLong(_id))
@@ -206,7 +212,9 @@ cdef class StringTable(object):
         return _id
 
     cpdef stdint.uint32_t index(self, object string) except? -1:
-        return self._index(string)
+        # The encoder calls _index directly under its own lock. Standalone callers do not.
+        with self._lock:
+            return self._index(string)
 
     cdef reset(self):
         PyDict_Clear(self._table)
@@ -215,7 +223,8 @@ cdef class StringTable(object):
         self._next_id = 1
 
     def __len__(self):
-        return PyLong_FromLong(self._next_id)
+        with self._lock:
+            return PyLong_FromLong(self._next_id)
 
     def __contains__(self, object string):
         return PyBool_FromLong(PyDict_Contains(self._table, string))
@@ -240,7 +249,6 @@ cdef class MsgpackStringTable(StringTable):
     cdef int max_size
     cdef int _sp_len
     cdef stdint.uint32_t _sp_id
-    cdef object _lock
     cdef size_t _reset_size
 
     def __init__(self, max_size):
@@ -251,7 +259,6 @@ cdef class MsgpackStringTable(StringTable):
         self.max_size = max_size
         self.pk.length = MSGPACK_STRING_TABLE_LENGTH_PREFIX_SIZE
         self._sp_len = 0
-        self._lock = threading.RLock()
         super(MsgpackStringTable, self).__init__()
 
         self.index(ORIGIN_KEY)
@@ -366,7 +373,7 @@ cdef class BufferedEncoder(object):
     def __cinit__(self, size_t max_size, size_t max_item_size):
         self.max_size = max_size
         self.max_item_size = max_item_size
-        self._lock = threading.Lock()
+        self._lock = locks.Lock()
 
     # ---- Abstract methods ----
 
@@ -438,7 +445,7 @@ cdef class MsgpackEncoderBase(BufferedEncoder):
         self.max_size = max_size
         self.pk.buf_size = buf_size
         self.max_item_size = max_item_size if max_item_size < max_size else max_size
-        self._lock = threading.RLock()
+        self._lock = locks.RLock()
         self._reset_buffer()
 
     def __dealloc__(self):
@@ -446,7 +453,8 @@ cdef class MsgpackEncoderBase(BufferedEncoder):
         self.pk.buf = NULL
 
     def __len__(self):  # TODO: Use a better name?
-        return self._count
+        with self._lock:
+            return self._count
 
     cpdef _decode(self, data):
         import msgpack
