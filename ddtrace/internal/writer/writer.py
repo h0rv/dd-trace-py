@@ -1032,6 +1032,7 @@ class NativeWriter(periodic.PeriodicService, TraceWriter, AgentWriterInterface):
         # Native exporter methods require exclusive access because PyO3 rejects
         # overlapping mutable borrows.
         self._exporter_lock = forksafe.RLock()
+        self._service_lock = forksafe.Lock()
         # Stop must close publication without waiting on an exporter send or build. Only writers
         # whose stop closes it (see _begin_shutdown) need a lock of their own.
         self._exporter_lifecycle_lock = (
@@ -1287,7 +1288,7 @@ class NativeWriter(periodic.PeriodicService, TraceWriter, AgentWriterInterface):
         if self._discarded_by_refresh:
             return  # Do not rebuild the exporter or flush the old one's stats by shutting it down.
         if client.ENDPOINT == "v0.5/traces":
-            self._clients = [AgentWriterClientV4(self._buffer_size, self._max_payload_size)]
+            downgraded = AgentWriterClientV4(self._buffer_size, self._max_payload_size)
             self._api_version = "v0.4"
             if self._exporter_stopping:
                 return  # No exporter is needed for a writer that is stopping.
@@ -1299,12 +1300,14 @@ class NativeWriter(periodic.PeriodicService, TraceWriter, AgentWriterInterface):
                 # A build that finishes later must not install an exporter on the stopped writer.
                 discarded = self._discarded_by_refresh
                 stopping = self._exporter_stopping
-                if not discarded and not stopping:
+                superseded = self._clients[0].ENDPOINT != client.ENDPOINT
+                if not discarded and not stopping and not superseded:
                     old_exporter, self._exporter = self._exporter, new_exporter
+                    self._clients = [downgraded]
             if discarded:
                 new_exporter.drop()
                 return
-            if stopping:
+            if stopping or superseded:
                 # This unused exporter has no trace data to flush. Stop its native workers
                 # instead of leaking them through drop() during ordinary shutdown.
                 self._shutdown_exporter(new_exporter)
@@ -1382,7 +1385,7 @@ class NativeWriter(periodic.PeriodicService, TraceWriter, AgentWriterInterface):
             with self._exporter_lock:
                 # drop_buffered_traces() closes the gate before taking this lock, so no send
                 # starts after a refresh and none reaches a dropped exporter.
-                if self._discarded_by_refresh or (exporter := self._exporter) is None:
+                if self._discarded_by_refresh or client not in self._clients or (exporter := self._exporter) is None:
                     return
                 if self._otlp_endpoint is not None:
                     exporter.set_otlp_resource_attributes(self._resource_attributes)
@@ -1395,6 +1398,7 @@ class NativeWriter(periodic.PeriodicService, TraceWriter, AgentWriterInterface):
                 raise e
             if code == 404 or code == 415:
                 self._downgrade(code, client)
+                return
             else:
                 raise e
         finally:
