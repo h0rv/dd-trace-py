@@ -723,13 +723,18 @@ stack_failure_msg: t.Optional[str] = platform_unsupported_msg or None
 stack_is_available: bool = False
 
 if not platform_is_supported:
-    if config.enabled:
-        logger.debug("Profiling is not supported on this platform (%s), disabling", platform_unsupported_msg)
+    if config.enabled or _should_arm(config.source):
+        logger.warning("Disabling profiling: %s", platform_unsupported_msg)
     config.enabled = False  # pyright: ignore[reportAttributeAccessIssue]
     config.install = False  # pyright: ignore[reportAttributeAccessIssue]
     # Remote Config starts the profiler without looking at config.enabled.
     config.remote_config_experiment = False  # pyright: ignore[reportAttributeAccessIssue]
     config.stack.enabled = False  # pyright: ignore[reportAttributeAccessIssue]
+    config.lock.enabled = False
+    config.memory.enabled = False
+    config.heap.enabled = False
+    config.heap.sample_size = 0
+    config.pytorch.enabled = False
     config.exception.enabled = False  # pyright: ignore[reportAttributeAccessIssue]
     config.native_heap.enabled = False  # pyright: ignore[reportAttributeAccessIssue]
 else:
