@@ -1,4 +1,3 @@
-import sysconfig
 import typing
 
 from ddtrace.internal import forksafe
@@ -34,7 +33,7 @@ class CaptureSampler:
             return False
 
 
-if not typing.TYPE_CHECKING and not sysconfig.get_config_var("Py_GIL_DISABLED"):
+if not typing.TYPE_CHECKING:
     try:
         from ddtrace.profiling.collector._sampler import CaptureSampler  # noqa: F811
     except ImportError:

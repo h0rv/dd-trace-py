@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import sys
 import sysconfig
 from typing import Optional
 
@@ -55,9 +56,9 @@ def test_free_threaded_armed_profiler_installs_stack_hooks() -> None:
         assert set(threading._installed_thread_hooks) == {"_set_native_id", "_bootstrap_inner"}
         assert not config.memory.enabled and not config.heap.sample_size
         assert not config.pytorch.enabled and not config.native_heap.enabled
-        assert not config.lock.enabled and not config.exception.enabled
+        assert config.lock.enabled and not config.exception.enabled
     assert not config.enabled
-    assert "ddtrace.profiling.collector._lock" not in sys.modules
+    assert "ddtrace.profiling.collector._memalloc" not in sys.modules
     assert not sys._is_gil_enabled()  # type: ignore[attr-defined]
 
 
@@ -189,7 +190,7 @@ class TestExcludeModulesConfig:
 
 
 @pytest.mark.skipif(
-    sysconfig.get_config_var("Py_GIL_DISABLED"), reason="Lock profiler is not built on free-threaded CPython"
+    sysconfig.get_config_var("Py_GIL_DISABLED") and sys.version_info < (3, 14), reason="Requires the lock profiler"
 )
 def test_always_excluded_modules_contains_required_entries() -> None:
     """_ALWAYS_EXCLUDED_MODULES must always contain the core stdlib concurrency modules.
@@ -250,7 +251,7 @@ class TestDumpSettings:
 
 
 @pytest.mark.skipif(
-    sysconfig.get_config_var("Py_GIL_DISABLED"), reason="Lock profiler is not built on free-threaded CPython"
+    sysconfig.get_config_var("Py_GIL_DISABLED") and sys.version_info < (3, 14), reason="Requires the lock profiler"
 )
 @pytest.mark.subprocess(env=dict(DD_PROFILING_LOCK_EXCLUDE_MODULES=""))
 def test_always_excluded_modules_cannot_be_overridden() -> None:
