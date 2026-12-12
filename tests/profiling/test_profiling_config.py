@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import sysconfig
 from typing import Optional
 
 import pytest
@@ -29,6 +30,23 @@ def test_free_threaded_build_is_unsupported() -> None:
     assert not profiling.config.pytorch.enabled
 
     print("OK")
+
+
+@pytest.mark.skipif(not sysconfig.get_config_var("Py_GIL_DISABLED"), reason="Requires a free-threaded build")
+@pytest.mark.subprocess(env=dict(DD_PROFILING_ENABLED="armed", PYTHON_GIL=None), err=None)
+def test_armed_profiler_does_not_load_collectors() -> None:
+    import sys
+
+    import ddtrace.auto  # noqa: F401
+    from ddtrace.internal.settings.profiling import config
+    import ddtrace.profiling
+
+    assert not ddtrace.profiling.is_available
+    assert not config.install
+    assert not config.enabled
+    assert not config.remote_config_experiment
+    assert "ddtrace.profiling.collector._lock" not in sys.modules
+    assert not sys._is_gil_enabled()
 
 
 class TestMaxFramesConfig:
@@ -158,6 +176,9 @@ class TestExcludeModulesConfig:
         assert cfg.exclude_modules == frozenset({"uvicorn", "asyncio"})
 
 
+@pytest.mark.skipif(
+    sysconfig.get_config_var("Py_GIL_DISABLED"), reason="Lock profiler is not built on free-threaded CPython"
+)
 def test_always_excluded_modules_contains_required_entries() -> None:
     """_ALWAYS_EXCLUDED_MODULES must always contain the core stdlib concurrency modules.
 
@@ -216,6 +237,9 @@ class TestDumpSettings:
         assert settings["upload_interval"] == 30.0
 
 
+@pytest.mark.skipif(
+    sysconfig.get_config_var("Py_GIL_DISABLED"), reason="Lock profiler is not built on free-threaded CPython"
+)
 @pytest.mark.subprocess(env=dict(DD_PROFILING_LOCK_EXCLUDE_MODULES=""))
 def test_always_excluded_modules_cannot_be_overridden() -> None:
     """Even with an empty user exclude list, stdlib modules (threading, asyncio, concurrent)
