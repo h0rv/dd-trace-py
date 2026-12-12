@@ -132,11 +132,13 @@ class TraceSamplingProcessor(TraceProcessor):
                 for span in trace:
                     span._set_attribute(_APM_ENABLED_METRIC_KEY, 0)
 
-            if chunk_root.context.sampling_priority is None:
-                _, discard = self.sampler.sample_or_discard(chunk_root._local_root)
+            priority = chunk_root.context.sampling_priority
+            if priority is None or (priority <= 0 and chunk_root._sampling_lock is not None):
+                _, discard = self.sampler.sample_once(chunk_root._local_root)
                 if discard:
                     return None
-                if chunk_root.context.sampling_priority is None:
+                priority = chunk_root.context.sampling_priority
+                if priority is None:
                     # NOTE: This should never happen, `self.sampler.sample(..)` should always set the sampling priority.
                     log.error(
                         "DatadogSampler failed to sample trace. Local Root: %s",
@@ -146,7 +148,7 @@ class TraceSamplingProcessor(TraceProcessor):
 
             # single span sampling rules are applied if the trace is about to be dropped
             # DEV: the dropping is handled by the native trace exporter
-            if self.single_span_rules and chunk_root.context.sampling_priority <= 0:
+            if self.single_span_rules and priority <= 0:
                 for span in trace:
                     for rule in self.single_span_rules:
                         if rule.match(span):
@@ -245,20 +247,19 @@ class TraceTagsProcessor(TraceProcessor):
 
 
 class _Trace:
-    __slots__ = ("spans", "num_finished", "discarded")
+    __slots__ = ("spans", "finished", "discarded")
 
-    def __init__(self, spans: Optional[list[Span]] = None, num_finished: int = 0):
-        self.spans: list[Span] = spans if spans is not None else []
-        self.num_finished: int = num_finished
+    def __init__(self) -> None:
+        self.spans: list[Span] = []
+        self.finished: set[Span] = set()
         self.discarded: bool = False
 
     def remove_finished(self) -> list[Span]:
-        # perf: Avoid Span.finished which is a computed property and has function call overhead
-        #       so check Span.duration_ns manually.
-        finished = [s for s in self.spans if s.duration_ns is not None]
-        if finished:
-            self.spans[:] = [s for s in self.spans if s.duration_ns is None]
-            self.num_finished = 0
+        # A span can have a duration while another thread is still running its finish hooks.
+        # Only flush spans that reached the aggregator, in start order.
+        finished = [s for s in self.spans if s in self.finished]
+        self.spans = [s for s in self.spans if s not in self.finished]
+        self.finished.clear()
         return finished
 
 
@@ -339,7 +340,7 @@ class SpanAggregator(SpanProcessor):
         # MicroVM only: (generation, runtime ID the writer was built for). A refresh publishes both as
         # one value, so span start and finish read them without taking a lock.
         self._runtime_identity: Optional[tuple[int, str]] = (0, get_runtime_id()) if in_aws_lambda_microvm() else None
-        self._traces: defaultdict[int, _Trace] = defaultdict(lambda: _Trace())
+        self._traces: defaultdict[int, _Trace] = defaultdict(_Trace)
         # Only MicroVM identity refreshes need a lock that resets after fork; keep the plain lock elsewhere.
         self._lock = forksafe.RLock() if in_aws_lambda_microvm() else RLock()
         # A sync-mode writer whose send was deferred until the finishing thread releases its locks.
@@ -468,10 +469,10 @@ class SpanAggregator(SpanProcessor):
                 and span._get_ctx_item(_RUNTIME_IDENTITY_GENERATION_KEY) != identity_generation
             ):
                 return
-            trace.num_finished += 1
+            trace.finished.add(span)
             num_buffered = len(trace.spans)
-            is_trace_complete = trace.num_finished >= num_buffered
-            num_finished = trace.num_finished
+            num_finished = len(trace.finished)
+            is_trace_complete = num_finished == num_buffered
             should_partial_flush = False
             if is_trace_complete:
                 finished = trace.spans
@@ -479,11 +480,7 @@ class SpanAggregator(SpanProcessor):
             elif self.partial_flush_enabled and num_finished >= self.partial_flush_min_spans:
                 should_partial_flush = True
                 finished = trace.remove_finished()
-                if finished:
-                    finished[0]._set_attribute("_dd.py.partial_flush", num_finished)
-                else:
-                    # num_finished was out of sync with the actual finished spans, skip partial flush
-                    return
+                finished[0]._set_attribute("_dd.py.partial_flush", num_finished)
             else:
                 return
             # Capture the generation before processing so an identity refresh can invalidate this trace.
@@ -591,8 +588,8 @@ class SpanAggregator(SpanProcessor):
         if log.isEnabledFor(logging.WARNING):
             unsent_spans = [
                 f"trace_id={s.trace_id} parent_id={s.parent_id} span_id={s.span_id} name={s.name} resource={s.resource} started={s.start} sampling_priority={s.context.sampling_priority}"  # noqa: E501
-                for t in self._traces.values()
-                for s in t.spans
+                for t in self._traces.copy().values()
+                for s in t.spans.copy()
             ]
             if unsent_spans:
                 log.warning(
@@ -885,6 +882,12 @@ class SpanAggregator(SpanProcessor):
             self.reset_trace_buffer_after_fork()
         return None
 
+    def reset_after_fork(self) -> None:
+        # A regular RLock may still be owned by a thread that did not survive fork.
+        if not self._identity_refresh_enabled:
+            self._lock = RLock()
+        self.reset_trace_buffer_after_fork()
+
     def reset_trace_buffer_after_fork(self) -> None:
         """Discard inherited traces without touching the fork-unsafe writer."""
-        self._traces = defaultdict(lambda: _Trace())
+        self._traces = defaultdict(_Trace)
