@@ -698,24 +698,51 @@ record_greenlet_switch(PyObject* Py_UNUSED(m), PyObject* args)
 
 // ---- Native call monitoring (C callback for sys.monitoring CALL events) ----
 
-// Cached sys.monitoring.DISABLE sentinel and tool ID (looked up at runtime).
-// The sentinel is never released: the CALL handler can still be running when
-// stop_native_monitoring() is called, because its attribute lookups may run Python code.
-// DISABLE is a static CPython object, so keeping the reference costs nothing.
+// Cached sys.monitoring tool ID (looked up at runtime)
 static constexpr const char* g_tool_name = "dd-profiling";
-static PyObject* g_disable_sentinel = nullptr;
 static int g_tool_id = -1;
+
+static PyObject*
+native_qualname(PyObject* callable)
+{
+#ifdef Py_GIL_DISABLED
+    // CPython 3.14's descr_get_qualname lazily writes d_qualname without
+    // synchronization. Method wrappers delegate to the same descriptor. Read
+    // their owner and name instead of touching that shared cache.
+    if (!PyCFunction_Check(callable) && !PyType_Check(callable)) {
+        PyObject* owner = nullptr;
+        const int found = PyObject_GetOptionalAttrString(callable, "__objclass__", &owner);
+        if (found < 0) {
+            return nullptr;
+        }
+        if (found) {
+            PyObject* prefix = PyType_Check(owner) ? PyObject_GetAttrString(owner, "__qualname__") : nullptr;
+            Py_DECREF(owner);
+            if (!prefix || !PyUnicode_Check(prefix)) {
+                Py_XDECREF(prefix);
+                return nullptr;
+            }
+            PyObject* name = PyObject_GetAttrString(callable, "__name__");
+            PyObject* result = name && PyUnicode_Check(name) ? PyUnicode_FromFormat("%U.%U", prefix, name) : nullptr;
+            Py_XDECREF(name);
+            Py_DECREF(prefix);
+            return result;
+        }
+    }
+#endif
+    return PyObject_GetAttrString(callable, "__qualname__");
+}
 
 // C callback for sys.monitoring CALL events.
 // On every CALL, extracts callable info, registers C callables in the registry,
 // and returns DISABLE for all callables (Python and C) so each call site fires only once.
 static PyObject*
-native_call_handler(PyObject* Py_UNUSED(self), PyObject* const* args, Py_ssize_t nargs)
+native_call_handler(PyObject* disable, PyObject* const* args, Py_ssize_t nargs)
 {
     // args: [code, instruction_offset, callable, arg0]
     if (nargs < 3) {
-        Py_INCREF(g_disable_sentinel);
-        return g_disable_sentinel;
+        Py_INCREF(disable);
+        return disable;
     }
 
     PyObject* callable = args[2];
@@ -729,13 +756,14 @@ native_call_handler(PyObject* Py_UNUSED(self), PyObject* const* args, Py_ssize_t
     // __init__/__new__ are C implementations that don't fire separate CALL events.
     if (PyFunction_Check(callable)  // def / lambda / async def
         || PyMethod_Check(callable) // bound method wrapping a PyFunction
-        || (PyType_Check(callable) && (reinterpret_cast<PyTypeObject*>(callable)->tp_flags & Py_TPFLAGS_HEAPTYPE)) ||
+        || (PyType_Check(callable) &&
+            (PyType_GetFlags(reinterpret_cast<PyTypeObject*>(callable)) & Py_TPFLAGS_HEAPTYPE)) ||
         PyGen_Check(callable)              // generator object (not a C call)
         || PyCoro_CheckExact(callable)     // coroutine object
         || PyAsyncGen_CheckExact(callable) // async generator object
     ) {
-        Py_INCREF(g_disable_sentinel);
-        return g_disable_sentinel;
+        Py_INCREF(disable);
+        return disable;
     }
 
     // Remaining callables are assumed to be C-level: builtin_function_or_method,
@@ -746,8 +774,8 @@ native_call_handler(PyObject* Py_UNUSED(self), PyObject* const* args, Py_ssize_t
     int offset_bytes = static_cast<int>(PyLong_AsLong(offset_obj));
     if (offset_bytes == -1 && PyErr_Occurred()) {
         PyErr_Clear();
-        Py_INCREF(g_disable_sentinel);
-        return g_disable_sentinel;
+        Py_INCREF(disable);
+        return disable;
     }
 
     uintptr_t code_ptr = reinterpret_cast<uintptr_t>(code);
@@ -757,7 +785,7 @@ native_call_handler(PyObject* Py_UNUSED(self), PyObject* const* args, Py_ssize_t
 
     // Get name: try __qualname__, fall back to __name__, then type name
     std::string name;
-    PyObject* qualname = PyObject_GetAttrString(callable, "__qualname__");
+    PyObject* qualname = native_qualname(callable);
     if (qualname && PyUnicode_Check(qualname)) {
         const char* s = PyUnicode_AsUTF8(qualname);
         if (s) {
@@ -777,7 +805,20 @@ native_call_handler(PyObject* Py_UNUSED(self), PyObject* const* args, Py_ssize_t
         } else {
             Py_XDECREF(pyname);
             PyErr_Clear();
+#ifdef Py_GIL_DISABLED
+            // A heap type can be renamed by another thread. Its tp_name is
+            // borrowed storage, so hold a reference to the name instead.
+            PyObject* type_name = PyObject_GetAttrString(reinterpret_cast<PyObject*>(Py_TYPE(callable)), "__name__");
+            if (type_name != nullptr && PyUnicode_Check(type_name)) {
+                if (const char* s = PyUnicode_AsUTF8(type_name)) {
+                    name = s;
+                }
+            }
+            Py_XDECREF(type_name);
+            PyErr_Clear();
+#else
             name = Py_TYPE(callable)->tp_name;
+#endif
         }
     }
 
@@ -798,8 +839,8 @@ native_call_handler(PyObject* Py_UNUSED(self), PyObject* const* args, Py_ssize_t
     ProfilerState::get().native_call_registry.register_call_site(
       code_ptr, offset_bytes, first_lineno, std::move(name), std::move(module));
 
-    Py_INCREF(g_disable_sentinel);
-    return g_disable_sentinel;
+    Py_INCREF(disable);
+    return disable;
 }
 
 static PyMethodDef native_call_handler_def = {
@@ -838,15 +879,6 @@ start_native_monitoring(PyObject* Py_UNUSED(self), PyObject* Py_UNUSED(args))
     Py_DECREF(sys_mod);
     if (!monitoring) {
         return nullptr;
-    }
-
-    // Cache the DISABLE sentinel
-    if (!g_disable_sentinel) {
-        g_disable_sentinel = PyObject_GetAttrString(monitoring, "DISABLE");
-        if (!g_disable_sentinel) {
-            Py_DECREF(monitoring);
-            return nullptr;
-        }
     }
 
     // Look up PROFILER_ID at runtime instead of hardcoding
@@ -934,8 +966,11 @@ start_native_monitoring(PyObject* Py_UNUSED(self), PyObject* Py_UNUSED(args))
     }
     Py_DECREF(result);
 
-    // Create the handler function object
-    PyObject* handler = PyCFunction_New(&native_call_handler_def, nullptr);
+    // Bind DISABLE as the callback's self. An in-flight call keeps it alive
+    // even when another thread unregisters the handler during shutdown.
+    PyObject* disable = PyObject_GetAttrString(monitoring, "DISABLE");
+    PyObject* handler = disable ? PyCFunction_New(&native_call_handler_def, disable) : nullptr;
+    Py_XDECREF(disable);
     if (!handler) {
         cleanup_native_monitoring(monitoring, true);
         Py_DECREF(call_event);
@@ -1334,5 +1369,8 @@ PyInit__stack(void) // NOLINT(bugprone-reserved-identifier)
     if (!m)
         return nullptr;
 
+#ifdef Py_GIL_DISABLED
+    PyUnstable_Module_SetGIL(m, Py_MOD_GIL_NOT_USED);
+#endif
     return m;
 }
