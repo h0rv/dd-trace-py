@@ -1,3 +1,4 @@
+import sysconfig
 from typing import Any
 from typing import Optional
 
@@ -38,6 +39,8 @@ class _UnavailableProfiler:
 
 
 try:
+    if sysconfig.get_config_var("Py_GIL_DISABLED"):
+        raise ImportError("profiling is not yet supported on free-threaded builds")
     from .profiler import Profiler  # noqa: F401
 
     is_available = True

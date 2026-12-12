@@ -169,7 +169,9 @@ if _env_truthy("DD_PROFILING_NATIVE_HEAP_ENABLED") and is_musl_libc():
         "WARNING: DD_PROFILING_NATIVE_HEAP_ENABLED is set but the native heap-gotter "
         "cdylib is only built on manylinux (glibc); skipping on musllinux."
     )
-BUILD_NATIVE_HEAP_GOTTER: bool = _env_truthy("DD_PROFILING_NATIVE_HEAP_ENABLED") and not is_musl_libc()
+BUILD_NATIVE_HEAP_GOTTER: bool = (
+    not IS_FREE_THREADED and _env_truthy("DD_PROFILING_NATIVE_HEAP_ENABLED") and not is_musl_libc()
+)
 # Keep the staged cdylib unstripped when building with the upstream test-support
 # feature (hook-hit counter for e2e / integration tests).
 BUILD_NATIVE_HEAP_GOTTER_TEST_SUPPORT = _env_truthy("DD_PROFILING_NATIVE_HEAP_TEST_SUPPORT")
@@ -356,9 +358,15 @@ def is_64_bit_python():
     return sys.maxsize > (1 << 32)
 
 
+# _memalloc rejects Py_GIL_DISABLED and echion uses stack references unavailable on 3.14t.
+# Keep the profiler and its dependencies out of tracing-only builds.
+BUILD_PROFILER = not IS_FREE_THREADED and sys.version_info < (3, 16)
+BUILD_NATIVE_PROFILER = BUILD_PROFILER and CURRENT_OS in ("Linux", "Darwin") and is_64_bit_python()
+
 rust_features = ["stats"]
-if CURRENT_OS in ("Linux", "Darwin") and is_64_bit_python() and sys.version_info < (3, 16):
+if BUILD_NATIVE_PROFILER:
     rust_features.append("profiling")
+if CURRENT_OS in ("Linux", "Darwin") and is_64_bit_python() and sys.version_info < (3, 16):
     if not SERVERLESS_BUILD:
         rust_features.append("crashtracker")
 if not SERVERLESS_BUILD:
@@ -976,7 +984,7 @@ class CustomBuildExt(build_ext):
             self.build_rust()
 
         # Build libdd_wrapper before building other extensions that depend on it
-        if CURRENT_OS in ("Linux", "Darwin") and is_64_bit_python() and sys.version_info < (3, 16):
+        if BUILD_NATIVE_PROFILER:
             with _time_phase("build_libdd_wrapper"):
                 self.build_libdd_wrapper()
 
@@ -1872,22 +1880,20 @@ if not IS_PYSTON:
             CMakeExtension("ddtrace.appsec._iast._taint_tracking._native", source_dir=IAST_DIR, optional=False)
         )
 
-    if CURRENT_OS in ("Linux", "Darwin") and is_64_bit_python() and sys.version_info < (3, 16):
+    if BUILD_NATIVE_PROFILER:
         # Memory profiler now uses CMake to support Abseil dependency
         MEMALLOC_DIR = HERE / "ddtrace" / "profiling" / "collector"
         memalloc_cmake_args = []
         if os.environ.get("DD_PROFILING_MEMALLOC_ASSERT_ON_REENTRY", "0") not in ("0", ""):
             memalloc_cmake_args.append("-DMEMALLOC_ASSERT_ON_REENTRY=ON")
-        # _memalloc_frame.h has #error on free-threaded builds; memalloc.py tolerates the missing module.
-        if not IS_FREE_THREADED:
-            ext_modules.append(
-                CMakeExtension(
-                    "ddtrace.profiling.collector._memalloc",
-                    source_dir=MEMALLOC_DIR,
-                    cmake_args=memalloc_cmake_args,
-                    optional=False,
-                )
+        ext_modules.append(
+            CMakeExtension(
+                "ddtrace.profiling.collector._memalloc",
+                source_dir=MEMALLOC_DIR,
+                cmake_args=memalloc_cmake_args,
+                optional=False,
             )
+        )
 
         ext_modules.append(
             CMakeExtension(
@@ -1936,7 +1942,7 @@ if os.getenv("DD_CYTHONIZE", "1").lower() in ("1", "yes", "on", "true"):
             ),
         ]
 
-        if sys.version_info < (3, 16):
+        if BUILD_PROFILER:
             _cython_sources += [
                 CythonExtension(
                     "ddtrace.profiling._threading",
@@ -2012,7 +2018,7 @@ setup(
         "ddtrace.appsec.sca": ["_cve_data.json"],
         "ddtrace.internal": ["third-party.tar.gz"],
         "ddtrace.internal.datadog.profiling": (
-            ["libdd_wrapper*.*"]
+            (["libdd_wrapper*.*"] if BUILD_NATIVE_PROFILER else [])
             + (["libdd_heap_gotter*.so", "libdd_heap_gotter*.dylib"] if BUILD_NATIVE_HEAP_GOTTER else [])
         ),
     },

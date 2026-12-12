@@ -22,6 +22,10 @@ def test_free_threaded_build_is_unsupported() -> None:
     assert not profiling.config.enabled
     assert not profiling.config.install
     assert not profiling.config.remote_config_experiment
+    assert not profiling.config.lock.enabled
+    assert not profiling.config.memory.enabled
+    assert not profiling.config.heap.sample_size
+    assert not profiling.config.pytorch.enabled
 
     print("OK")
 
