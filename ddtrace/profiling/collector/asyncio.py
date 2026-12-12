@@ -6,19 +6,28 @@ from types import ModuleType
 from . import _lock
 
 
-class _ProfiledAsyncioLock(_lock._ProfiledLock):
+class _AsyncLockBase(_lock._ProfiledAsyncLock):
+    def _owner_id(self) -> int:
+        try:
+            return id(asyncio.current_task())
+        except RuntimeError:
+            # release() is also permitted outside a running loop.
+            return 0
+
+
+class _ProfiledAsyncioLock(_AsyncLockBase):
     pass
 
 
-class _ProfiledAsyncioSemaphore(_lock._ProfiledLock):
+class _ProfiledAsyncioSemaphore(_AsyncLockBase):
     pass
 
 
-class _ProfiledAsyncioBoundedSemaphore(_lock._ProfiledLock):
+class _ProfiledAsyncioBoundedSemaphore(_AsyncLockBase):
     pass
 
 
-class _ProfiledAsyncioCondition(_lock._ProfiledLock):
+class _ProfiledAsyncioCondition(_AsyncLockBase):
     pass
 
 

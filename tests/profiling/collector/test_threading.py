@@ -868,15 +868,13 @@ def test_flush_sample_handles_shallow_stack() -> None:
 
     init_ddup("test_flush_sample_shallow")
 
-    # Create lock normally to get proper init_location
+    # Leave the lock held across stop to exercise an outstanding acquisition.
     with ThreadingLockCollector(module=threading, capture_pct=100):
         lock = threading.Lock()
+        lock.acquire()
 
-    # Access the wrapped _ProfiledLock
     profiled_lock = cast(_ProfiledLock, lock)
-
-    # Simulate acquired state
-    profiled_lock.acquired_time = time.monotonic_ns()
+    assert profiled_lock.acquired_time is not None
     profiled_lock.name = "test_lock"
 
     # Direct call to _flush_sample creates shallow stack
@@ -888,6 +886,7 @@ def test_flush_sample_handles_shallow_stack() -> None:
 
     # Should NOT crash
     profiled_lock._flush_sample(start, end, is_acquire=False)
+    lock.release()
 
 
 @pytest.mark.subprocess(env=dict(DD_PROFILING_ENABLE_ASSERTS="false"))
@@ -2058,8 +2057,7 @@ class TestGenericLockProfiling(LockCollectorTestBase):
                 "tracer",
                 "capture_sampler",
                 "init_location",
-                "acquired_time",
-                "acquired_generation",
+                "_holds",
                 "name",
             }
             assert set(_ProfiledLock.__slots__) == expected_slots

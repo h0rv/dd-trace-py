@@ -1,3 +1,5 @@
+# cython: freethreading_compatible=True
+# cython: nonecheck=True
 # cython: annotation_typing=False
 # ^^^ Prevents Cython from interpreting Python type annotations (e.g., `x: int`, `-> str`)
 # as C type declarations. Without this, annotations like `Optional[str]` or `Callable[..., Any]`
@@ -13,13 +15,14 @@ import time
 from types import CodeType
 from types import FrameType
 from types import ModuleType
-from types import TracebackType
 from typing import Any
 from typing import Callable
 from typing import ClassVar
 from typing import Optional
 from typing import Union
 from typing import cast
+
+import cython
 
 from ddtrace.internal.datadog.profiling import ddup
 from ddtrace.internal.module import ModuleWatchdog
@@ -59,8 +62,62 @@ _ALWAYS_EXCLUDED_MODULES: frozenset = frozenset({
 cdef extern from "Python.h":
     PyFrameObject* PyEval_GetFrame()
 
-# Source of _ProfiledLock._profiling_generation values; never reused, so 0 always means stopped.
-cdef unsigned long long _last_profiling_generation = 0
+
+@cython.final
+@cython.trashcan(True)
+@cython.auto_pickle(False)
+cdef class _Hold:
+    """The wrapper owns a sentinel followed by outstanding acquisitions, newest first."""
+
+    cdef unsigned long long owner
+    cdef object generation
+    cdef long long start
+    cdef _Hold previous
+    cdef Py_ssize_t depth
+
+    cdef void push(self, _Hold hold, bint multiple):
+        # No allocation or Python call can suspend the section. Keep any
+        # displaced hold alive until outside it.
+        cdef _Hold displaced
+        with cython.critical_section(self):
+            displaced = self.previous
+            if multiple:
+                hold.previous = displaced
+                self.depth += 1
+            else:
+                self.depth = 1
+            self.previous = hold
+
+    cdef _Hold pop(self, unsigned long long owner, bint owner_required):
+        # A recursive release consumes the innermost hold. Semaphore holders and
+        # condition waiters can finish out of order. For a release from another
+        # thread/task, permits are interchangeable, so take the newest one.
+        cdef _Hold parent = self
+        cdef _Hold hold
+        cdef Py_ssize_t i
+        with cython.critical_section(self):
+            for i in range(self.depth):
+                if parent.previous.owner == owner:
+                    break
+                parent = parent.previous
+            else:
+                if owner_required:
+                    return None
+                parent = self
+            hold = parent.previous
+            if hold is not None:
+                parent.previous = hold.previous
+                hold.previous = None
+                self.depth -= 1
+        return hold
+
+    cdef object latest_time(self):
+        cdef _Hold hold
+        with cython.critical_section(self):
+            hold = self.previous
+        if hold is not None and hold.generation is not None:
+            return hold.start
+        return None
 
 
 cdef tuple _current_thread():
@@ -121,17 +178,18 @@ class _ProfiledLock:
         "tracer",
         "capture_sampler",
         "init_location",
-        "acquired_time",
-        "acquired_generation",
+        "_holds",
         "name",
     )
 
     # Set on subclassses by LockCollector start/stop.
     # Locks may outlive the collector that created them, and Locks need to know
     # that they should not emit samples after the Profiler has stopped.
-    # 0 means stopped; each start sets a new value, so an operation that began under
-    # a previous collector run is not recorded after a restart.
-    _profiling_generation: ClassVar[int] = 0
+    # Each start publishes a fresh token. An outstanding hold keeps its token
+    # alive across restarts, without a shared native generation counter.
+    _profiling_generation: ClassVar[Optional[object]] = None
+    _multiple_holds: ClassVar[bool] = False
+    _owner_required: ClassVar[bool] = False
 
     def __init__(
         self,
@@ -151,9 +209,16 @@ class _ProfiledLock:
         else:
             code: CodeType = frame.f_code
             self.init_location = "%s:%d" % (os.path.basename(code.co_filename), frame.f_lineno)
-        self.acquired_time: Optional[int] = None
-        self.acquired_generation: int = 0
+        self._holds = _Hold()
         self.name: Optional[str] = None
+
+    @property
+    def acquired_time(self) -> Optional[int]:
+        cdef _Hold holds = self._holds
+        return holds.latest_time()
+
+    def _owner_id(self) -> int:
+        return _thread.get_ident()
 
     # gevent compatibility — gevent's _patch_existing_locks calls
     # type(threading.RLock()) to determine the RLock type, then scans gc.get_objects()
@@ -217,56 +282,39 @@ class _ProfiledLock:
         return self._acquire(self.__wrapped__.__aenter__, *args, **kwargs)
 
     def _acquire(self, inner_func: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
-        cdef CaptureSampler sampler = <CaptureSampler>self.capture_sampler
-        cdef unsigned long long generation = self._profiling_generation
-        if generation == 0:
-            # acquired_time may still be set by an acquire sampled before stop, so skip the assert below.
-            return inner_func(*args, **kwargs)
+        cdef CaptureSampler sampler = self.capture_sampler
+        generation = self._profiling_generation
+        if generation is None or not sampler.capture():
+            if not self._multiple_holds or sampler.capture_pct == 0:
+                return inner_func(*args, **kwargs)
+            generation = None
+        cdef long long start = time.monotonic_ns() if generation is not None else 0
+        result = inner_func(*args, **kwargs)
+        if result is not False:
+            self._acquired(generation, start)
+        return result
 
-        if not sampler.capture():
-            if config.enable_asserts:
-                # Ensure acquired_time is not set when acquire is not sampled
-                # (else a bogus release sample is produced)
-                assert self.acquired_time is None or self.acquired_generation != generation, (
-                    "Expected acquired_time to be None when acquire is not sampled, got %r" % (self.acquired_time,)
-                )  # nosec
-
-            return inner_func(*args, **kwargs)
-
-        cdef long long start = time.monotonic_ns()
-        cdef long long end
-        result: Any = None
-        error_info: Optional[tuple[BaseException, Optional[TracebackType]]] = None
-        try:
-            result = inner_func(*args, **kwargs)
-        except BaseException as exc:
-            error_info = (exc, exc.__traceback__)
-
-        if result is False and error_info is None:
-            return result
-
-        # A blocking acquire can finish after the collector stopped (or stopped and
-        # restarted), so check that the same collector run is still active.
-        if self._profiling_generation == generation:
-            end = time.monotonic_ns()
-            self.acquired_time = end
-            self.acquired_generation = generation
+    def _acquired(self, generation: Optional[object], long long start) -> None:
+        # An unsampled recursive acquire still needs its own entry so an inner
+        # release cannot consume a sampled outer hold. Never record a failed wait.
+        cdef long long end = time.monotonic_ns() if generation is not None else 0
+        cdef _Hold holds = self._holds
+        cdef _Hold hold = _Hold()
+        hold.owner = self._owner_id() if self._multiple_holds else 0
+        if generation is not None and generation is self._profiling_generation:
+            hold.start = end
+            hold.generation = generation
+        holds.push(hold, self._multiple_holds)
+        if hold.generation is not None:
             try:
                 self._update_name()
-                self._flush_sample(start, end, True)
+                if generation is self._profiling_generation:
+                    self._flush_sample(start, hold.start, True)
             except AssertionError:
                 if config.enable_asserts:
                     raise
             except Exception:
                 pass  # nosec
-
-        if error_info is not None:
-            err: BaseException
-            tb: Optional[TracebackType]
-            err, tb = error_info
-            raise err.with_traceback(tb)
-
-        return result
 
     def release(self, *args: Any, **kwargs: Any) -> Any:
         return self._release(self.__wrapped__.release, *args, **kwargs)
@@ -278,30 +326,51 @@ class _ProfiledLock:
         return self._release(self.__wrapped__.__aexit__, *args, **kwargs)
 
     def _release(self, inner_func: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
-        start: Optional[int] = getattr(self, "acquired_time", None)
-        self.acquired_time = None
-
-        # Note: this can raise an exception. We don't catch it because we
-        # want to be transparent about errors (for obvious reasons) and we
-        # don't need to "look" at the errors because we're not capturing them
-        # anywhere.
-        # What comes next in the function is only code for sampling the lock
-        # release, so it is irrelevant if it fails.
-        result = inner_func(*args, **kwargs)
-
-        # Skip holds that began under a previous collector run: the duration would span the stopped interval.
-        if start is None or self.acquired_generation != self._profiling_generation:
-            return result
-
+        cdef _Hold holds = self._holds
+        cdef unsigned long long owner = self._owner_id() if self._multiple_holds else 0
+        # Detach both time and generation before waking the next acquirer.
+        cdef _Hold hold = holds.pop(owner, self._owner_required)
+        cdef _Hold extra
+        more = None
+        if hold is not None and (len(args) == 1 or kwargs):
+            # threading.Semaphore.release(n) may return several permits.
+            count = args[0] if args else kwargs.get("n", 1)
+            if type(count) is int and count > 1:
+                more = []
+                while count > 1:
+                    extra = holds.pop(owner, self._owner_required)
+                    if extra is None:
+                        break
+                    more.append(extra)
+                    count -= 1
         try:
-            self._flush_sample(start, time.monotonic_ns(), False)
+            result = inner_func(*args, **kwargs)
+        except BaseException:
+            if more:
+                for extra in reversed(more):
+                    holds.push(extra, True)
+            if hold is not None:
+                holds.push(hold, self._multiple_holds)
+            raise
+        if more:
+            end = time.monotonic_ns()
+            self._released(hold, end)
+            for extra in more:
+                self._released(extra, end)
+        elif hold is not None and hold.generation is not None:
+            self._released(hold, time.monotonic_ns())
+        return result
+
+    def _released(self, _Hold hold not None, long long end) -> None:
+        if hold.generation is None or hold.generation is not self._profiling_generation:
+            return
+        try:
+            self._flush_sample(hold.start, end, False)
         except AssertionError:
             if config.enable_asserts:
                 raise
         except Exception:
             pass  # nosec
-
-        return result
 
     def _flush_sample(self, long long start, long long end, bint is_acquire) -> None:
         """Push lock profiling data to ddup."""
@@ -406,6 +475,36 @@ class _ProfiledLock:
         except Exception:
             # Instrumentation must never crash user code
             pass  # nosec
+
+
+class _ProfiledAsyncLock(_ProfiledLock):
+    """Time the wait itself, not the creation of a coroutine that may never run."""
+
+    _multiple_holds = True
+
+    async def _acquire(self, inner_func: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        cdef CaptureSampler sampler = self.capture_sampler
+        generation = self._profiling_generation
+        if generation is None or not sampler.capture():
+            generation = None
+        cdef long long start = time.monotonic_ns() if generation is not None else 0
+        result = await inner_func(*args, **kwargs)
+        if result is not False and sampler.capture_pct != 0:
+            self._acquired(generation, start)
+        return result
+
+    async def __aexit__(self, *args: Any, **kwargs: Any) -> Any:
+        cdef _Hold holds = self._holds
+        cdef _Hold hold = holds.pop(self._owner_id(), False)
+        try:
+            result = await self.__wrapped__.__aexit__(*args, **kwargs)
+        except BaseException:
+            if hold is not None:
+                holds.push(hold, True)
+            raise
+        if hold is not None and hold.generation is not None:
+            self._released(hold, time.monotonic_ns())
+        return result
 
 
 class _LockAllocatorWrapper:
@@ -601,9 +700,7 @@ class LockCollector(collector.CaptureSamplerCollector):
         """Start collecting lock usage."""
         _c_initialize_gevent_support()
         self.patch()
-        global _last_profiling_generation
-        _last_profiling_generation += 1
-        self.PROFILED_LOCK_CLASS._profiling_generation = _last_profiling_generation
+        self.PROFILED_LOCK_CLASS._profiling_generation = object()
 
         LockCollector._active_collectors.add(self)
         LockCollector._ensure_gevent_monkey_hook()
@@ -643,7 +740,7 @@ class LockCollector(collector.CaptureSamplerCollector):
     def _stop_service(self) -> None:
         """Stop collecting lock usage."""
         super(LockCollector, self)._stop_service()  # type: ignore[safe-super]
-        self.PROFILED_LOCK_CLASS._profiling_generation = 0
+        self.PROFILED_LOCK_CLASS._profiling_generation = None
         self.unpatch()
         LockCollector._active_collectors.discard(self)
         if self._reimport_hook is not None:
