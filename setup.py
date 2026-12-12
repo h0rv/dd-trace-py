@@ -1975,6 +1975,16 @@ if os.getenv("DD_CYTHONIZE", "1").lower() in ("1", "yes", "on", "true"):
                     sources=["ddtrace/profiling/collector/_task.pyx"],
                     language="c",
                 ),
+                CythonExtension(
+                    "ddtrace.profiling.collector._sampler",
+                    sources=["ddtrace/profiling/collector/_sampler.pyx"],
+                    language="c",
+                ),
+                CythonExtension(
+                    "ddtrace.profiling.collector._lock",
+                    sources=["ddtrace/profiling/collector/_lock.pyx"],
+                    language="c",
+                ),
             ]
         if BUILD_PROFILER and not IS_FREE_THREADED:
             _cython_sources += [
@@ -1986,16 +1996,6 @@ if os.getenv("DD_CYTHONIZE", "1").lower() in ("1", "yes", "on", "true"):
                 CythonExtension(
                     "ddtrace.profiling.collector._fast_poisson",
                     sources=["ddtrace/profiling/collector/_fast_poisson.pyx"],
-                    language="c",
-                ),
-                CythonExtension(
-                    "ddtrace.profiling.collector._sampler",
-                    sources=["ddtrace/profiling/collector/_sampler.pyx"],
-                    language="c",
-                ),
-                CythonExtension(
-                    "ddtrace.profiling.collector._lock",
-                    sources=["ddtrace/profiling/collector/_lock.pyx"],
                     language="c",
                 ),
             ]

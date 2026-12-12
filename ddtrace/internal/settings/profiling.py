@@ -724,7 +724,6 @@ stack_is_available: bool = False
 if sysconfig.get_config_var("Py_GIL_DISABLED"):
     # The stack sampler uses kernel snapshots instead of racing interpreter writes with memcpy.
     config.stack.fast_copy = False  # pyright: ignore[reportAttributeAccessIssue]
-    config.lock.enabled = False
     config.memory.enabled = False
     config.heap.enabled = False
     config.heap.sample_size = 0
