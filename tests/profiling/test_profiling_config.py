@@ -62,6 +62,22 @@ def test_free_threaded_armed_profiler_installs_stack_hooks() -> None:
     assert not sys._is_gil_enabled()  # type: ignore[attr-defined]
 
 
+@pytest.mark.skipif(not sysconfig.get_config_var("Py_GIL_DISABLED"), reason="Requires a free-threaded build")
+@pytest.mark.subprocess(env=dict(DD_PROFILING_MEMORY_ENABLED="true", DD_PROFILING_HEAP_ENABLED="true", PYTHON_GIL=None))
+def test_memory_cannot_be_enabled_by_local_or_remote_requests() -> None:
+    import sys
+
+    from ddtrace.internal.profiling.remoteconfig import _wanted_collectors
+    from ddtrace.internal.settings.profiling import config
+    from ddtrace.profiling.collector import memalloc
+
+    assert not config.memory.enabled and not config.heap.enabled and not config.heap.sample_size
+    assert not any(_wanted_collectors({"allocations": True, "heapObjects": True, "heapSize": True}).values())
+    assert memalloc._memalloc is None
+    assert "ddtrace.profiling.collector._memalloc" not in sys.modules
+    assert not sys._is_gil_enabled()  # type: ignore[attr-defined]
+
+
 class TestMaxFramesConfig:
     def test_default(self) -> None:
         assert ProfilingConfig().max_frames == 64

@@ -102,6 +102,7 @@ ddup_failure_msg: Optional[str]
 ddup_is_available: bool
 stack_failure_msg: Optional[str]
 stack_is_available: bool
+memory_is_available: bool
 exception_failure_msg: str
 exception_is_available: bool
 

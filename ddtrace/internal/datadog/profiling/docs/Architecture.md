@@ -79,6 +79,10 @@ Collector files are in `ddtrace/profiling/collector/`.
 | Exception (`_exception.pyx`) | Registers a `sys.monitoring` RAISE callback through `ddtrace.internal.monitoring`. Samples about one in `DD_PROFILING_EXCEPTION_SAMPLING_INTERVAL` raised exceptions, at random intervals. | Requires Python 3.12+ or free-threaded Python 3.14 or 3.15. Threads share one sampling sequence. Each thread guards against recursion while formatting exceptions. |
 | PyTorch (`pytorch.py`) | Wraps `torch.profiler.profile`. When a trace is ready, converts its events into samples. | Adds GPU time, GPU memory and FLOPs sample types. |
 
+On free-threaded CPython, the build excludes `_memalloc`. Neither environment variables nor Remote Config can enable allocation or Python heap sampling. On 3.14 and 3.15, `PyMem_SetAllocator` locks the allocator table for writes, but `PyMem_Malloc` and `PyObject_Malloc` read the function and context without that lock. Installing or restoring hooks while other threads allocate can pair a function with the wrong context.
+
+A safe implementation needs a way to install wrappers before concurrent allocation starts, preserve mimalloc in both domains, and drain active calls before retiring state. It must also synchronize cross-thread free, reuse, realloc and snapshots, and capture frames without allocating Python objects.
+
 The lock, exception and PyTorch collectors push samples through `ddup.SampleHandle`.
 The stack sampler and memalloc call dd_wrapper directly.
 
@@ -90,6 +94,10 @@ Each sample is built in a `Datadog::Sample` (`dd_wrapper/include/sample.hpp`):
 2. The caller pushes values, frames and labels.
 3. `flush_sample()` adds the sample to the profile while it holds the profile lock.
 4. `SampleManager::drop_sample()` returns the `Sample` to the pool.
+
+A `SampleHandle` accepts one operation at a time. Concurrent or recursive use raises `RuntimeError` rather than waiting while another call converts Python arguments. Flushing consumes the handle. A child process ignores inherited handles because their string IDs belong to the parent's dictionary.
+
+The exporter serializes configuration, upload preparation, upload and reset. This keeps the endpoint counts and labels in the same profile and keeps the strings used by the uploader alive during the send. Sample collection does not take this lock.
 
 memalloc does not use the pool: each sampled allocation keeps its own `Sample`.
 
