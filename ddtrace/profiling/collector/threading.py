@@ -1,4 +1,3 @@
-import sysconfig
 from types import ModuleType
 import typing
 
@@ -7,67 +6,78 @@ from ddtrace.internal.datadog.profiling import stack
 from ddtrace.internal.logger import get_logger
 from ddtrace.internal.settings.profiling import config
 
+from . import _lock
+
 
 log = get_logger(__name__)
 
 
-if typing.TYPE_CHECKING or not sysconfig.get_config_var("Py_GIL_DISABLED"):
-    from . import _lock
+class _ProfiledThreadingLock(_lock._ProfiledLock):
+    pass
 
-    class _ProfiledThreadingLock(_lock._ProfiledLock):
-        pass
 
-    class _ProfiledThreadingRLock(_lock._ProfiledLock):
-        pass
+class _ProfiledThreadingRLock(_lock._ProfiledLock):
+    _multiple_holds = True
+    _owner_required = True
 
-    class _ProfiledThreadingSemaphore(_lock._ProfiledLock):
-        pass
 
-    class _ProfiledThreadingBoundedSemaphore(_lock._ProfiledLock):
-        pass
+class _ProfiledThreadingSemaphore(_lock._ProfiledLock):
+    _multiple_holds = True
 
-    class _ProfiledThreadingCondition(_lock._ProfiledLock):
-        pass
 
-    class _ThreadingLockCollectorBase(_lock.LockCollector):
-        def __init__(self, *args: typing.Any, module: ModuleType, **kwargs: typing.Any) -> None:
-            # The threading module is passed in. It is imported at startup, and importing threading there would
-            # load it before the application can e.g. monkey-patch it with gevent.
-            # Importing it on construction is not safe either, as collectors are created while holding the
-            # service lock, and the import could wait for another thread that holds the threading module lock while
-            # waiting for the service lock, which would deadlock.
-            type(self).MODULE = module
-            super().__init__(*args, **kwargs)
+class _ProfiledThreadingBoundedSemaphore(_lock._ProfiledLock):
+    _multiple_holds = True
 
-    class ThreadingLockCollector(_ThreadingLockCollectorBase):
-        """Record threading.Lock usage."""
 
-        PROFILED_LOCK_CLASS: type[_ProfiledThreadingLock] = _ProfiledThreadingLock
-        PATCHED_LOCK_NAME: str = "Lock"
+class _ProfiledThreadingCondition(_lock._ProfiledLock):
+    _multiple_holds = True
+    _owner_required = True
 
-    class ThreadingRLockCollector(_ThreadingLockCollectorBase):
-        """Record threading.RLock usage."""
 
-        PROFILED_LOCK_CLASS: type[_ProfiledThreadingRLock] = _ProfiledThreadingRLock
-        PATCHED_LOCK_NAME: str = "RLock"
+class _ThreadingLockCollectorBase(_lock.LockCollector):
+    def __init__(self, *args: typing.Any, module: ModuleType, **kwargs: typing.Any) -> None:
+        # The threading module is passed in. It is imported at startup, and importing threading there would
+        # load it before the application can e.g. monkey-patch it with gevent.
+        # Importing it on construction is not safe either, as collectors are created while holding the
+        # service lock, and the import could wait for another thread that holds the threading module lock while
+        # waiting for the service lock, which would deadlock.
+        type(self).MODULE = module
+        super().__init__(*args, **kwargs)
 
-    class ThreadingSemaphoreCollector(_ThreadingLockCollectorBase):
-        """Record threading.Semaphore usage."""
 
-        PROFILED_LOCK_CLASS: type[_ProfiledThreadingSemaphore] = _ProfiledThreadingSemaphore
-        PATCHED_LOCK_NAME: str = "Semaphore"
+class ThreadingLockCollector(_ThreadingLockCollectorBase):
+    """Record threading.Lock usage."""
 
-    class ThreadingBoundedSemaphoreCollector(_ThreadingLockCollectorBase):
-        """Record threading.BoundedSemaphore usage."""
+    PROFILED_LOCK_CLASS: type[_ProfiledThreadingLock] = _ProfiledThreadingLock
+    PATCHED_LOCK_NAME: str = "Lock"
 
-        PROFILED_LOCK_CLASS: type[_ProfiledThreadingBoundedSemaphore] = _ProfiledThreadingBoundedSemaphore
-        PATCHED_LOCK_NAME: str = "BoundedSemaphore"
 
-    class ThreadingConditionCollector(_ThreadingLockCollectorBase):
-        """Record threading.Condition usage."""
+class ThreadingRLockCollector(_ThreadingLockCollectorBase):
+    """Record threading.RLock usage."""
 
-        PROFILED_LOCK_CLASS: type[_ProfiledThreadingCondition] = _ProfiledThreadingCondition
-        PATCHED_LOCK_NAME: str = "Condition"
+    PROFILED_LOCK_CLASS: type[_ProfiledThreadingRLock] = _ProfiledThreadingRLock
+    PATCHED_LOCK_NAME: str = "RLock"
+
+
+class ThreadingSemaphoreCollector(_ThreadingLockCollectorBase):
+    """Record threading.Semaphore usage."""
+
+    PROFILED_LOCK_CLASS: type[_ProfiledThreadingSemaphore] = _ProfiledThreadingSemaphore
+    PATCHED_LOCK_NAME: str = "Semaphore"
+
+
+class ThreadingBoundedSemaphoreCollector(_ThreadingLockCollectorBase):
+    """Record threading.BoundedSemaphore usage."""
+
+    PROFILED_LOCK_CLASS: type[_ProfiledThreadingBoundedSemaphore] = _ProfiledThreadingBoundedSemaphore
+    PATCHED_LOCK_NAME: str = "BoundedSemaphore"
+
+
+class ThreadingConditionCollector(_ThreadingLockCollectorBase):
+    """Record threading.Condition usage."""
+
+    PROFILED_LOCK_CLASS: type[_ProfiledThreadingCondition] = _ProfiledThreadingCondition
+    PATCHED_LOCK_NAME: str = "Condition"
 
 
 # Latest hook installed for each Thread method, keyed by method name.

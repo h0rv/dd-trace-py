@@ -17,11 +17,14 @@ class _ProfiledLock:
     tracer: typing.Optional[Tracer]
     capture_sampler: collector.CaptureSampler
     init_location: str
-    acquired_time: typing.Optional[int]
     name: typing.Optional[str]
-    acquired_generation: int
-    _profiling_generation: typing.ClassVar[int]
+    _profiling_generation: typing.ClassVar[typing.Optional[object]]
+    _multiple_holds: typing.ClassVar[bool]
+    _owner_required: typing.ClassVar[bool]
 
+    @property
+    def acquired_time(self) -> typing.Optional[int]: ...
+    def _owner_id(self) -> int: ...
     def __init__(
         self,
         wrapped: typing.Any,
@@ -49,6 +52,8 @@ class _ProfiledLock:
     def _flush_sample(self, start: int, end: int, is_acquire: bool) -> None: ...
     def _find_name(self, var_dict: dict[str, typing.Any]) -> typing.Optional[str]: ...
     def _update_name(self) -> None: ...
+
+class _ProfiledAsyncLock(_ProfiledLock): ...
 
 class _LockAllocatorWrapper:
     _func: typing.Callable[..., typing.Any]
