@@ -1,11 +1,13 @@
 import contextlib
 import os
+import sys
 import time
 from unittest import mock
 
 import pytest
 
 from ddtrace.ext import SpanTypes
+from ddtrace.internal.runtime.constants import CTX_SWITCH_INVOLUNTARY
 from ddtrace.internal.runtime.constants import DEFAULT_RUNTIME_METRICS
 from ddtrace.internal.runtime.constants import ENV
 from ddtrace.internal.runtime.constants import GC_COUNT_GEN0
@@ -229,7 +231,11 @@ class TestRuntimeMetrics(BaseTestCase):
     def test_all_metrics(self):
         with managed_runtime_metrics() as runtime_metrics:
             metrics = set([k for (k, v) in runtime_metrics])
-        self.assertSetEqual(metrics, DEFAULT_RUNTIME_METRICS)
+        # Mach reports a combined switch count, not a separate involuntary count.
+        expected = (
+            DEFAULT_RUNTIME_METRICS - {CTX_SWITCH_INVOLUNTARY} if sys.platform == "darwin" else DEFAULT_RUNTIME_METRICS
+        )
+        self.assertSetEqual(metrics, expected)
 
     def test_one_metric(self):
         with managed_runtime_metrics(enabled=[GC_COUNT_GEN0]) as runtime_metrics:

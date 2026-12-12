@@ -3,6 +3,7 @@ tests for Tracer and utilities.
 """
 
 import contextlib
+import contextvars
 import gc
 import logging
 from os import getpid
@@ -2005,7 +2006,8 @@ def test_closing_other_context_spans_single_span(tracer, test_spans):
 
     span = tracer.trace("main thread")
     assert tracer.current_span() is span
-    t1 = threading.Thread(target=_target, args=(span,))
+    # Free-threaded builds inherit the caller's context by default. This test needs an empty one.
+    t1 = threading.Thread(target=contextvars.Context().run, args=(_target, span))
     t1.start()
     t1.join(60)
     assert tracer.current_span() is None
@@ -2028,7 +2030,7 @@ def test_closing_other_context_spans_multi_spans(tracer, test_spans):
     root = tracer.trace("root span")
     span = tracer.trace("child span")
     assert tracer.current_span() is span
-    t1 = threading.Thread(target=_target, args=(span,))
+    t1 = threading.Thread(target=contextvars.Context().run, args=(_target, span))
     t1.start()
     t1.join(60)
     assert tracer.current_span() is root
