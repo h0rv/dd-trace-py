@@ -9,15 +9,16 @@ from ddtrace.internal.settings.profiling import ProfilingConfig
 
 
 @pytest.mark.subprocess(env=dict(DD_PROFILING_ENABLED="true"), out="OK\n", err=None)
-def test_free_threaded_build_is_unsupported() -> None:
+def test_free_threaded_313_build_is_unsupported() -> None:
     import sys
     import sysconfig
 
     get_config_var = sysconfig.get_config_var
     sysconfig.get_config_var = lambda name: 1 if name == "Py_GIL_DISABLED" else get_config_var(name)
     sys.modules.pop("ddtrace.internal.settings.profiling", None)
+    sys.version_info = (3, 13, 0, "final", 0)  # type: ignore[assignment]
 
-    from ddtrace.internal.settings import profiling
+    import ddtrace.internal.settings.profiling as profiling
 
     assert profiling.platform_unsupported_msg == "profiling is not yet supported on free-threaded builds"
     assert not profiling.config.enabled
@@ -33,19 +34,30 @@ def test_free_threaded_build_is_unsupported() -> None:
 
 @pytest.mark.skipif(not sysconfig.get_config_var("Py_GIL_DISABLED"), reason="Requires a free-threaded build")
 @pytest.mark.subprocess(env=dict(DD_PROFILING_ENABLED="armed", PYTHON_GIL=None), err=None)
-def test_armed_profiler_does_not_load_collectors() -> None:
+def test_free_threaded_armed_profiler_installs_stack_hooks() -> None:
     import sys
 
     import ddtrace.auto  # noqa: F401
     from ddtrace.internal.settings.profiling import config
     import ddtrace.profiling
 
-    assert not ddtrace.profiling.is_available
-    assert not config.install
+    if sys.version_info < (3, 14) or sys.version_info >= (3, 16):
+        assert not ddtrace.profiling.is_available
+        assert not config.install
+        assert not config.remote_config_experiment
+    else:
+        from ddtrace.profiling.collector import threading
+
+        assert ddtrace.profiling.is_available, ddtrace.profiling.failure_msg
+        assert config.install and config.stack.enabled
+        assert not config.stack.fast_copy
+        assert set(threading._installed_thread_hooks) == {"_set_native_id", "_bootstrap_inner"}
+        assert not config.memory.enabled and not config.heap.sample_size
+        assert not config.pytorch.enabled and not config.native_heap.enabled
+        assert not config.lock.enabled and not config.exception.enabled
     assert not config.enabled
-    assert not config.remote_config_experiment
     assert "ddtrace.profiling.collector._lock" not in sys.modules
-    assert not sys._is_gil_enabled()
+    assert not sys._is_gil_enabled()  # type: ignore[attr-defined]
 
 
 class TestMaxFramesConfig:

@@ -40,8 +40,11 @@ class _UnavailableProfiler:
 
 try:
     if sysconfig.get_config_var("Py_GIL_DISABLED"):
-        raise ImportError("profiling is not yet supported on free-threaded builds")
-    from .profiler import Profiler  # noqa: F401
+        from ddtrace.internal.settings import profiling as _settings
+
+        if not _settings.ddup_is_available or not _settings.stack_is_available:
+            raise ImportError(_settings.ddup_failure_msg or _settings.stack_failure_msg)
+    from .profiler import Profiler as Profiler
 
     is_available = True
 except Exception as e:

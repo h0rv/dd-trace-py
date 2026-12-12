@@ -320,14 +320,23 @@ def test_install_disabled_profiling_disabled_stack_disabled_installs_nothing() -
 )
 def test_install_disabled_profiling_enabled_stack_disabled_installs_nothing_on_profiler_restart() -> None:
     import asyncio
+    import sysconfig
 
     from ddtrace.internal._unpatched import _threading as ddtrace_threading
+    from ddtrace.internal.profiling.lifecycle import current_profiler
+    from ddtrace.internal.settings.profiling import config
     from ddtrace.internal.wrapping import is_wrapped
     from ddtrace.profiling import Profiler
-    from ddtrace.profiling import bootstrap
     from ddtrace.profiling.collector import threading as profiling_threading
 
-    bootstrap.profiler.stop(flush=False)  # type: ignore[attr-defined]
+    initial = current_profiler()
+    if sysconfig.get_config_var("Py_GIL_DISABLED") and not config.lock.enabled and not config.exception.enabled:
+        # Without any available collectors bootstrap must not start an empty profiler.
+        assert initial is None
+        initial = Profiler()
+        initial.start()
+    assert initial is not None
+    initial.stop(flush=False)
 
     p = Profiler()
     p.start()
