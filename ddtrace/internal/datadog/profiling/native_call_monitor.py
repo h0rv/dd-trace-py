@@ -10,6 +10,7 @@ reading frames to inject native call information.
 
 import sys
 
+from ddtrace.internal import forksafe
 from ddtrace.internal import uwsgi
 from ddtrace.internal.logger import get_logger
 
@@ -17,17 +18,13 @@ from ddtrace.internal.logger import get_logger
 log = get_logger(__name__)
 
 
-# Protected by the GIL -- start() and stop() are only called from Python code
-# holding the GIL, so concurrent access is not possible.
+# Protect both _started and the native tool registration across profiler restarts.
+_monitor_lock = forksafe.RLock()
 _started = False
 
 
 def start() -> None:
     """Start sys.monitoring-based native call tracking from C."""
-    global _started
-    if _started:
-        return
-
     if sys.version_info < (3, 12):
         return
 
@@ -42,8 +39,13 @@ def start() -> None:
 
     from ddtrace.internal.datadog.profiling.stack._stack import start_native_monitoring
 
+    global _started
     try:
-        start_native_monitoring()
+        with _monitor_lock:
+            if _started:
+                return
+            start_native_monitoring()
+            _started = True
     except RuntimeError:
         try:
             current_tool_name = sys.monitoring.get_tool(sys.monitoring.PROFILER_ID)
@@ -58,20 +60,17 @@ def start() -> None:
             ),
             current_tool_name,
         )
-        return
-
-    _started = True
 
 
 def stop() -> None:
     """Stop sys.monitoring-based native call tracking."""
-    global _started
-    if not _started:
-        return
-
     from ddtrace.internal.datadog.profiling.stack._stack import stop_native_monitoring
 
-    try:
-        stop_native_monitoring()
-    finally:
-        _started = False
+    global _started
+    with _monitor_lock:
+        if not _started:
+            return
+        try:
+            stop_native_monitoring()
+        finally:
+            _started = False
