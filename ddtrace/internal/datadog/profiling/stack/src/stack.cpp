@@ -99,11 +99,14 @@ stack_stop(PyObject* Py_UNUSED(self), PyObject* Py_UNUSED(args))
     // Clear SpanLinks so thread-to-span links from this run don't carry over to the next start().
     SpanLinks::get_instance().reset();
 
-    // Clear the native call registry. This is safe because we stop the
-    // Sampler above.
-    ProfilerState::get().native_call_registry.reset();
+    Py_END_ALLOW_THREADS; // Reattach before changing the registry inherited across fork.
 
-    Py_END_ALLOW_THREADS; // Re-acquire GIL
+    // A timed-out sampler may still hold references returned by lookup().
+    // Keep the entries alive until a later successful stop. Like registration,
+    // clear them while attached so Python cannot fork midway through a mutation.
+    if (!Sampler::get().is_running()) {
+        ProfilerState::get().native_call_registry.reset();
+    }
 
     if (Sampler::get().gc_enabled() && !GCFrameTracker::get().uninstall_current_interpreter()) {
         return nullptr;
