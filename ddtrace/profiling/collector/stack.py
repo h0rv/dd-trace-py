@@ -81,7 +81,7 @@ class StackCollector(collector.Collector):
         stack.set_gc_enabled(config.stack.gc_enabled)
         stack.set_fast_copy(config.stack.fast_copy)
         if stack.is_safe_copy_failed():
-            LOG.error("No safe memory copy method available (safe_memcpy and process_vm_readv both failed).")
+            LOG.error("No safe memory copy method available.")
             raise collector.CollectorUnavailable
         if not stack.start():
             LOG.error(

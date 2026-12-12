@@ -4,7 +4,9 @@
 #include <climits>
 #include <pyconfig.h>
 
-#if defined PL_DARWIN
+#if defined PL_LINUX
+#include <echion/pipe_copy.h>
+#elif defined PL_DARWIN
 #include <mach-o/dyld.h>
 #endif
 
@@ -76,7 +78,7 @@ is_python_embedded()
 
 #if defined PL_LINUX
 static bool
-probe_process_vm_readv()
+probe_kernel_copy(decltype(safe_copy) copy)
 {
     char src[128];
     char dst[128];
@@ -87,15 +89,19 @@ probe_process_vm_readv()
 
     struct iovec iov_dst = { dst, sizeof(dst) };
     struct iovec iov_src = { src, sizeof(src) };
-    ssize_t result = process_vm_readv(getpid(), &iov_dst, 1, &iov_src, 1, 0);
-    return result == static_cast<ssize_t>(sizeof(src));
+    const ssize_t result = copy(getpid(), &iov_dst, 1, &iov_src, 1, 0);
+    return result == static_cast<ssize_t>(sizeof(src)) && std::memcmp(src, dst, sizeof(src)) == 0;
 }
 
 __attribute__((constructor)) void
 init_safe_copy()
 {
-    // Always probe process_vm_readv so we know whether it is a valid fallback.
-    process_vm_readv_available = probe_process_vm_readv();
+    // Decide once. An individual bad address must not trigger another read.
+    if (probe_kernel_copy(process_vm_readv)) {
+        kernel_copy = process_vm_readv;
+    } else if (probe_kernel_copy(pipe_copy)) {
+        kernel_copy = pipe_copy;
+    }
 
     // Honor the fast-copy opt-out: when disabled via env var or when Python is
     // embedded, skip installing the SIGSEGV/SIGBUS handlers entirely.
@@ -103,12 +109,7 @@ init_safe_copy()
     // owns the signal handlers.
     if (fast_copy_env_disabled() || is_python_embedded()) {
         fast_copy_user_disabled = true;
-        if (process_vm_readv_available) {
-            safe_copy = process_vm_readv;
-        } else {
-            fprintf(stderr, "Failed to initialize safe copy interface\n");
-            failed_safe_copy = true;
-        }
+        set_fast_copy_enabled(false);
         return;
     }
 
@@ -120,13 +121,9 @@ init_safe_copy()
         safe_memcpy_initialized = true;
     } else {
         // std::cerr might not have been fully initialized at this point.
-        fprintf(stderr, "Failed to initialize segv catcher. Trying process_vm_readv.\n");
-        if (process_vm_readv_available) {
-            safe_copy = process_vm_readv;
+        fprintf(stderr, "Failed to initialize segv catcher. Trying kernel copy.\n");
+        if (set_fast_copy_enabled(false)) {
             mark_fast_copy_syscall_fallback();
-        } else {
-            fprintf(stderr, "Failed to initialize safe copy interface\n");
-            failed_safe_copy = true;
         }
     }
 }
@@ -159,35 +156,30 @@ bool
 set_fast_copy_enabled(bool enabled)
 {
     if (enabled) {
-        // Fast copy enabled: prefer safe_memcpy, fall back to process_vm_readv.
+        // Fast copy enabled: prefer safe_memcpy, fall back to a kernel copy.
         if (safe_memcpy_initialized) {
             safe_copy = safe_memcpy_wrapper;
             fast_copy_active = true;
 #if defined PL_LINUX
-            // A prior disable with no process_vm_readv sets failed_safe_copy; clear it
+            // A prior disable with no kernel copy sets failed_safe_copy; clear it
             // once a usable copy method is restored so start() can recover.
             failed_safe_copy = false;
 #endif
             return true;
         }
         fprintf(stderr,
-                "Warning: fast copy requested but safe_memcpy was not initialized; falling back to process_vm_readv\n");
+                "Warning: fast copy requested but safe_memcpy was not initialized; falling back to kernel copy\n");
         mark_fast_copy_syscall_fallback();
-
-        // Fall through to process_vm_readv.
     }
 
-    // Fast copy disabled (or safe_memcpy unavailable): try process_vm_readv only.
 #if defined PL_LINUX
-    if (process_vm_readv_available) {
-        safe_copy = process_vm_readv;
+    if (kernel_copy) {
+        safe_copy = kernel_copy;
         fast_copy_active = false;
         failed_safe_copy = false;
         return true;
     }
-    fprintf(stderr,
-            "No safe memory copy method available (safe_memcpy and process_vm_readv both failed); disabling stack "
-            "profiling\n");
+    fprintf(stderr, "No safe memory copy method available; disabling stack profiling\n");
     failed_safe_copy = true;
     return false;
 #elif defined PL_DARWIN
@@ -255,7 +247,7 @@ read_own_memory(uintptr_t address, void* buffer, size_t size)
 #if defined PL_LINUX
     struct iovec local = { buffer, size };
     struct iovec remote = { reinterpret_cast<void*>(address), size }; // NOLINT(performance-no-int-to-ptr)
-    return process_vm_readv(getpid(), &local, 1, &remote, 1, 0) == static_cast<ssize_t>(size);
+    return kernel_copy && kernel_copy(getpid(), &local, 1, &remote, 1, 0) == static_cast<ssize_t>(size);
 #elif defined PL_DARWIN
     mach_vm_size_t copied = 0;
     return mach_vm_read_overwrite(

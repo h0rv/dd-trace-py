@@ -88,10 +88,7 @@ fast_copy_handler_ops_enabled()
 inline bool safe_memcpy_initialized = false;
 
 #if defined PL_LINUX
-// Whether the process_vm_readv probe succeeded at constructor time.
-inline bool process_vm_readv_available = false;
-
-// True when neither safe_memcpy nor process_vm_readv could be initialized.
+// True when neither safe_memcpy nor a kernel copy could be initialized.
 inline bool failed_safe_copy = false;
 
 inline ssize_t (*safe_copy)(pid_t,
@@ -100,6 +97,9 @@ inline ssize_t (*safe_copy)(pid_t,
                             const struct iovec*,
                             unsigned long,
                             unsigned long) = process_vm_readv;
+
+// Selected at module load and never changed by warmup or handler swaps.
+inline decltype(safe_copy) kernel_copy = nullptr;
 #endif // PL_LINUX
 
 /**
@@ -147,7 +147,7 @@ int
 copy_memory(proc_ref_t proc_ref, const void* addr, ssize_t len, void* buf);
 #endif
 
-// Copies size bytes of this process's memory at address into buffer with a syscall (process_vm_readv on Linux,
+// Copies size bytes of this process's memory at address into buffer via the kernel (process_vm_readv or pipe on Linux,
 // mach_vm_read_overwrite on macOS). Returns false, without faulting, when any part of the range is unreadable.
 // Addresses are integers because callers take them from memory that has not been validated yet.
 //

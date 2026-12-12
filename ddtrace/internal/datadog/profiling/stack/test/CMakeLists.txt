@@ -121,6 +121,11 @@ configure_stack_internal_test(test_sampling_cycle_state)
 dd_wrapper_add_test(test_greenlet_snapshot test_greenlet_snapshot.cpp)
 configure_stack_internal_test(test_greenlet_snapshot)
 
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    dd_wrapper_add_test(test_pipe_copy test_pipe_copy.cpp)
+    target_include_directories(test_pipe_copy PRIVATE ../echion)
+endif()
+
 dd_wrapper_add_test(test_asyncio_debug test_asyncio_debug.cpp)
 configure_stack_internal_test(test_asyncio_debug)
 

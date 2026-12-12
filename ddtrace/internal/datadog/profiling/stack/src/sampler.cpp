@@ -433,7 +433,7 @@ Sampler::sampling_thread(const uint64_t seq_num)
     // Warm up on syscall copy; upgrade only if we still own both handlers.
     // Keep fast_copy_desired set so faulthandler reclaim can reinstall during warmup.
 #if defined PL_LINUX
-    const bool syscall_copy_available = process_vm_readv_available;
+    const bool syscall_copy_available = kernel_copy != nullptr;
 #else
     const bool syscall_copy_available = true; // mach_vm_read_overwrite is always available
 #endif
