@@ -47,6 +47,18 @@ class NativeRuntime(SharedRuntime):
         yield
         self.allow_after_fork_child()
 
+    def _prepare_macos_fork(self) -> None:
+        # Pause while the resolver is still available. A running worker can leave
+        # the child with unusable system state even if we abandon its Tokio pool.
+        self.before_python_fork()
+        if not self.restart_pending():
+            self.before_fork()
+
+    def _resume_macos_parent(self) -> None:
+        self.after_python_fork_parent()
+        if not self.restart_pending():
+            self.after_fork_parent()
+
     def _install_subprocess_fork_hook(self) -> None:
         # subprocess and asyncio call _posixsubprocess.fork_exec directly, so
         # os.register_at_fork never runs for them. On macOS, libSystem locks the
@@ -61,6 +73,12 @@ class NativeRuntime(SharedRuntime):
         original_fork_exec = _posixsubprocess.fork_exec
         if getattr(original_fork_exec, "__ddtrace_native_fork_hook__", False):
             return
+
+        # os.fork() also takes the resolver lock before pthread_atfork. Mark it
+        # through Python's hooks. The child already abandons the inherited runtime
+        # in _defer_restart_in_child, so only the parent needs a matching reset.
+        forksafe.register_before_fork(self._prepare_macos_fork)
+        forksafe.register_after_parent(self._resume_macos_parent)
 
         def fork_exec(*args: Any, **kwargs: Any) -> Any:
             self.before_python_fork()
@@ -83,6 +101,8 @@ class NativeRuntime(SharedRuntime):
 
         import _posixsubprocess
 
+        forksafe.unregister_before_fork(self._prepare_macos_fork)
+        forksafe.unregister_parent(self._resume_macos_parent)
         if _posixsubprocess.fork_exec is wrapped_fork_exec:
             setattr(_posixsubprocess, "fork_exec", self._original_fork_exec)
         self._rebind_imported_subprocess_fork_exec(wrapped_fork_exec, self._original_fork_exec)
@@ -109,10 +129,13 @@ class NativeRuntime(SharedRuntime):
                 If None, waits indefinitely — only safe if all workers have
                 already been stopped (e.g. via TraceExporter.shutdown).
         """
-        if "uwsgi" in sys.modules:
-            super().shutdown_in_thread(timeout_ms=timeout_ms)
-        else:
-            super().shutdown(timeout_ms=timeout_ms)
+        # A child that never used the runtime still has the parent's Tokio pool.
+        # Its worker threads no longer exist, so shutdown cannot join them.
+        if not self.restart_pending():
+            if "uwsgi" in sys.modules:
+                super().shutdown_in_thread(timeout_ms=timeout_ms)
+            else:
+                super().shutdown(timeout_ms=timeout_ms)
         self._uninstall_subprocess_fork_hook()
         atexit.unregister(self._atexit)
         forksafe.unregister(self._defer_restart_in_child)

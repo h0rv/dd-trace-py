@@ -56,11 +56,9 @@ unsafe extern "C" fn before_fork() {
     while CHILD_RESTART_IN_PROGRESS.load(Ordering::Acquire) {
         std::thread::yield_now();
     }
-    // subprocess and asyncio mark this thread before _posixsubprocess.fork_exec.
-    // That fork does not run os.register_at_fork, and on macOS it already holds the
-    // resolver lock, so pausing here deadlocks if a worker is inside getaddrinfo.
-    // Skip the pause for every marked fork, not only when a lookup is in progress.
-    // os.fork and native forks are unmarked and still pause.
+    // On macOS, Python marks both os.fork and _posixsubprocess.fork_exec before
+    // libSystem locks the resolver. Pausing here would wait for a worker that
+    // needs that lock in getaddrinfo. Unmarked native forks still pause.
     if PYTHON_FORK_IN_PROGRESS.get() {
         return;
     }
