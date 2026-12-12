@@ -4,17 +4,23 @@ The threads only run in parallel on free-threaded builds, where the borrow helpe
 src/native/py_lock.rs make them wait for each other.
 """
 
+from concurrent.futures import ThreadPoolExecutor
 import sysconfig
 import threading
 import time
 from typing import Callable
 
+import msgpack
 import pytest
 
+from ddtrace._trace.processor import SpanAggregator
+from ddtrace._trace.sampler import DatadogSampler
 from ddtrace.constants import AUTO_KEEP
 from ddtrace.constants import USER_KEEP
+from ddtrace.internal._encoding import Packer
 from ddtrace.internal.constants import SamplingMechanism
 from ddtrace.internal.sampling import _set_sampling_tags
+from ddtrace.internal.writer import NativeWriter
 from ddtrace.propagation.http import HTTPPropagator
 from ddtrace.trace import Context
 from ddtrace.trace import Span
@@ -26,11 +32,11 @@ def _run_in_threads(targets: list[Callable[[int], object]], iterations: int = 30
     The list includes panics of the native code, which do not derive from Exception.
     """
     errors: list[BaseException] = []
-    barrier = threading.Barrier(len(targets))
+    barrier = threading.Barrier(len(targets), timeout=30)
 
     def worker(target: Callable[[int], object]) -> None:
-        barrier.wait()
         try:
+            barrier.wait()
             for n in range(iterations):
                 target(n)
         except BaseException as e:
@@ -109,7 +115,12 @@ def test_context_shared_by_threads():
     def set_origin(n: int) -> None:
         context.dd_origin = "synthetics" if n % 2 else "rum"
 
-    assert _run_in_threads([child, child, inject, inject, sample, set_origin]) == []
+    def update_baggage(n: int) -> None:
+        key = f"key{n % 32}"
+        context.set_baggage_item(key, str(n))
+        context.remove_baggage_item(key)
+
+    assert _run_in_threads([child, child, inject, inject, sample, set_origin, update_baggage]) == []
     assert {carrier["x-datadog-parent-id"] for carrier in carriers} == {str(parent.span_id)}
     assert {span.context.sampling_priority for span in children} == {USER_KEEP}
 
@@ -127,6 +138,108 @@ def test_baggage_item_and_struct_tag_removed_by_several_threads():
     assert _run_in_threads([set_and_remove] * 4, 2000) == []
     assert context.get_baggage_item("key") is None
     assert span._get_struct_tag("key") is None
+
+
+@pytest.mark.skipif(not sysconfig.get_config_var("Py_GIL_DISABLED"), reason="free-threaded sampling guard")
+def test_automatic_sampling_uses_one_token() -> None:
+    sampler = DatadogSampler(rate_limit=1, rate_limit_always_on=True)
+    root = Span("root")
+    results: list[bool] = []
+    assert not _run_in_threads([lambda _: results.append(sampler.sample_once(root)[0])] * 8, iterations=1)
+    assert results == [True] * 8
+    assert sampler.limiter.tokens_total == 1
+
+
+def test_finish_once() -> None:
+    callbacks: list[Span] = []
+    span = Span("shared", on_finish=[callbacks.append])
+    assert not _run_in_threads([lambda _: span.finish()] * 8, iterations=1)
+    assert callbacks == [span]
+
+
+def test_partial_flush_waits_for_finish_hooks() -> None:
+    from tests.utils import DummyWriter
+
+    aggregator = SpanAggregator(partial_flush_enabled=True, partial_flush_min_spans=1)
+    writer = DummyWriter()
+    aggregator.writer = writer
+    root = Span("root", on_finish=[aggregator.on_span_finish])
+    first = Span("first", trace_id=root.trace_id, on_finish=[aggregator.on_span_finish])
+
+    def finish_sibling(span: Span) -> None:
+        first.finish()
+        assert writer.pop() == [first]
+        span.set_tag("hook", "done")
+
+    second = Span("second", trace_id=root.trace_id, on_finish=[finish_sibling, aggregator.on_span_finish])
+    for span in (root, first, second):
+        aggregator.on_span_start(span)
+    second.finish()
+    assert writer.pop() == [second]
+    root.finish()
+    assert writer.pop() == [root]
+
+
+def test_shared_context_writer_flush() -> None:
+    payloads: list[bytes] = []
+
+    class RecordingWriter(NativeWriter):
+        def _send_payload(self, payload, count, client):
+            payloads.append(payload)
+
+    writer = RecordingWriter("http://127.0.0.1:9126", api_version="v0.4", sync_mode=True)
+    root = Span("root", trace_id=42, span_id=7)
+    context = root.context
+    context.sampling_priority = AUTO_KEEP
+    producers = 8
+    iterations = 50
+    barrier = threading.Barrier(producers + 1, timeout=30)
+
+    def produce(worker: int) -> None:
+        barrier.wait()
+        for index in range(iterations):
+            key = worker * iterations + index + 100
+            child = Span("child", trace_id=42, parent_id=7, span_id=key, context=context)
+            child.set_tag("key", str(key))
+            child._set_attribute("index", index)
+            child.link_span(context)
+            root.link_span(child.context)
+            child.finish()
+            writer._write_without_flush([child])
+
+    try:
+        with ThreadPoolExecutor(max_workers=producers) as pool:
+            futures = [pool.submit(produce, worker) for worker in range(producers)]
+            barrier.wait()
+            while not all(f.done() for f in futures):
+                writer.flush_queue(raise_exc=True)
+                time.sleep(0.001)
+            for future in futures:
+                future.result()
+        writer.flush_queue(raise_exc=True)
+    finally:
+        writer.shutdown_exporter()
+
+    spans = [span for payload in payloads for trace in msgpack.unpackb(payload, raw=False) for span in trace]
+    expected = set(range(100, 100 + producers * iterations))
+    assert len(spans) == len(expected)
+    assert {s["span_id"] for s in spans} == expected
+    assert {link.span_id for link in root._get_links()} == expected
+    for s in spans:
+        assert (s["trace_id"], s["parent_id"]) == (42, 7)
+        assert s["meta"]["key"] == str(s["span_id"])
+        assert s["metrics"]["index"] == (s["span_id"] - 100) % iterations
+        assert s["span_links"][0]["span_id"] == 7
+
+
+def test_shared_packer() -> None:
+    packer = Packer()
+
+    def pack(n: int) -> None:
+        value = [n, {"index": n}, bytearray(b"value")]
+        assert msgpack.unpackb(packer.pack(value), raw=False) == value
+
+    assert not _run_in_threads([pack] * 4)
 
 
 def test_span_context_first_build_wins():
