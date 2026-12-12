@@ -67,7 +67,9 @@ class ProfilerState
     // ========================================================================
     // Sample configuration
     // ========================================================================
-    unsigned int max_nframes{ g_default_max_nframes };
+    std::atomic<unsigned int> max_nframes{ g_default_max_nframes };
+    // Changes only in the single surviving thread after fork.
+    uint64_t fork_generation{ 0 };
     SampleType type_mask{ SampleType::All };
     size_t sample_pool_capacity{ g_default_sample_pool_capacity };
 
@@ -75,7 +77,7 @@ class ProfilerState
     // Profile state
     // ========================================================================
     Profile profile_state{};
-    bool timeline_enabled{ false };
+    std::atomic<bool> timeline_enabled{ false };
 
     // Snapshot of the profiler's user-facing configuration, stored as a
     // compact JSON object (e.g. `{"dd.profiling.enabled": true, ...}`).

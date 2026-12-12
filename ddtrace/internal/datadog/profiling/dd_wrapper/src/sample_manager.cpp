@@ -9,13 +9,8 @@ Datadog::SampleManager::set_max_nframes(unsigned int _max_nframes)
 {
     auto& state = ProfilerState::get();
     if (_max_nframes > 0) {
-        state.max_nframes = _max_nframes;
-    }
-
-    // If the user has requested more than we're allowed to give, reduce the limit and warn the user.
-    if (state.max_nframes > g_backend_max_nframes) {
-        // We don't emit an error here for now.
-        state.max_nframes = g_backend_max_nframes;
+        // Publish only the clamped value to concurrent sample constructors.
+        state.max_nframes = _max_nframes > g_backend_max_nframes ? g_backend_max_nframes : _max_nframes;
     }
 }
 

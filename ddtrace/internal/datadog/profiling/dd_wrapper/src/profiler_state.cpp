@@ -183,6 +183,7 @@ ProfilerState::postfork_parent()
 void
 ProfilerState::postfork_child()
 {
+    ++fork_generation;
     // profile_mtx was locked in prefork; ensure postfork_child is called on
     // every exit path to unlock it.
     // We need to call this at the end of the function because the Sampling Thread

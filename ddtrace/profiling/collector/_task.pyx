@@ -1,3 +1,4 @@
+# cython: freethreading_compatible=True
 from cpython.ref cimport PyObject
 from libc.stdint cimport uintptr_t
 
@@ -5,11 +6,13 @@ from types import ModuleType
 
 from wrapt.importer import when_imported
 
+from ddtrace.internal.forksafe import Lock
 from ddtrace.internal.settings.profiling import config
 from ddtrace.profiling import _asyncio
 
 _gevent_helper = None
 _gevent_support_initialized = False
+_gevent_init_lock = Lock()
 
 
 def _initialize_gevent_module(gevent: ModuleType) -> None:
@@ -24,10 +27,17 @@ def _initialize_gevent_module(gevent: ModuleType) -> None:
 cpdef initialize_gevent_support():
     global _gevent_support_initialized
 
-    if _gevent_support_initialized:
-        return
-    _gevent_support_initialized = True
-    when_imported("gevent")(_initialize_gevent_module)
+    with _gevent_init_lock:
+        if _gevent_support_initialized:
+            return
+        _gevent_support_initialized = True
+    # Registration can immediately call the hook and import more modules.
+    try:
+        when_imported("gevent")(_initialize_gevent_module)
+    except BaseException:
+        with _gevent_init_lock:
+            _gevent_support_initialized = False
+        raise
 
 
 cpdef uintptr_t task_object_address(object task):
@@ -66,7 +76,8 @@ cpdef get_task():
     # gevent fallback:
     # - if both gevent and asyncio are in use, asyncio task metadata wins
     # - this path works for both stack and non-stack profiling modes
-    if task_id is None and _gevent_helper is not None:
-        task_id, task_name, frame = _gevent_helper.get_current_greenlet_task()
+    helper = _gevent_helper
+    if task_id is None and helper is not None:
+        task_id, task_name, frame = helper.get_current_greenlet_task()
 
     return task_id, task_name, frame

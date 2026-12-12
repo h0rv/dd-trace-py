@@ -3,6 +3,8 @@ import json
 import logging
 import signal
 import sys
+import sysconfig
+from typing import TYPE_CHECKING
 from typing import Any
 from typing import Callable
 from typing import Optional
@@ -25,11 +27,15 @@ from ddtrace.internal.telemetry import telemetry_writer
 from ddtrace.internal.telemetry.constants import TELEMETRY_APM_PRODUCT
 from ddtrace.profiling import collector
 from ddtrace.profiling import scheduler
-from ddtrace.profiling.collector import exception
-from ddtrace.profiling.collector import memalloc
-from ddtrace.profiling.collector import pytorch
-from ddtrace.profiling.collector import stack
-from ddtrace.profiling.collector import threading
+
+
+_FREE_THREADED = bool(sysconfig.get_config_var("Py_GIL_DISABLED"))
+if TYPE_CHECKING or not _FREE_THREADED:
+    from ddtrace.profiling.collector import exception
+    from ddtrace.profiling.collector import memalloc
+    from ddtrace.profiling.collector import pytorch
+    from ddtrace.profiling.collector import stack
+    from ddtrace.profiling.collector import threading
 
 
 LOG = logging.getLogger(__name__)
@@ -248,6 +254,13 @@ class _ProfilerInstance(service.Service):
             if _exception_profiling_enabled is not None
             else profiling_config.exception.enabled
         )
+        # Private constructor overrides cannot opt into unbuilt collectors.
+        if _FREE_THREADED:
+            self._memory_collector_enabled = False
+            self._pytorch_collector_enabled = False
+            self._stack_collector_enabled = False
+            self._lock_collector_enabled = False
+            self._exception_profiling_enabled = False
         self.enable_code_provenance: bool = (
             enable_code_provenance if enable_code_provenance is not None else profiling_config.code_provenance
         )
@@ -533,7 +546,7 @@ class _ProfilerInstance(service.Service):
         self._collectors = started_collectors
 
     @staticmethod
-    def _rollback_collector_start(col: Union[collector.Collector, memalloc.MemoryCollector]) -> None:
+    def _rollback_collector_start(col: Union[collector.Collector, "memalloc.MemoryCollector"]) -> None:
         try:
             col._rollback_start()
         except Exception:

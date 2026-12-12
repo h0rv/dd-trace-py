@@ -1,3 +1,4 @@
+# cython: freethreading_compatible=True
 from __future__ import absolute_import
 
 from ddtrace.internal._unpatched import _threading as ddtrace_threading
@@ -5,20 +6,12 @@ from ddtrace.internal.native._threads import periodic_threads
 
 
 cpdef get_thread_by_id(thread_id):
-    # Look for all threads, including the ones we create
-    # We don't want to bother to lock anything here, especially with
-    # eventlet involved (sad-sweat-emoji). We make a best effort to get the thread name; if
-    # we fail, it'll just be an anonymous thread because it's either
-    # starting or dying.
+    # Take a strong reference in one lookup. Never cache by reusable thread ID.
+    # _limbo is keyed by Thread, not by ID; a starting thread may be anonymous.
     try:
-        return ddtrace_threading._active[thread_id]
-    except (KeyError, AttributeError):
-        try:
-            return ddtrace_threading._limbo[thread_id]
-        except (KeyError, AttributeError):
-            pass
-
-    return None
+        return ddtrace_threading._active.get(thread_id)
+    except AttributeError:
+        return None
 
 
 cpdef get_thread_name(thread_id):
