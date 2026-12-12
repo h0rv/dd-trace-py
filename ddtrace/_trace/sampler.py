@@ -142,6 +142,23 @@ class DatadogSampler:
         sampled, _ = self.sample_or_discard(span)
         return sampled
 
+    def sample_once(self, span: Span) -> tuple[bool, bool]:
+        # Injection and a partial flush can both observe an undecided local root. Only
+        # one may consume a rate limit token and publish a decision for that root.
+        lock = span._sampling_lock
+        if lock is None:
+            return self.sample_or_discard(span)
+        with lock:
+            priority = span.context.sampling_priority
+            if priority is not None:
+                # A rejected trace may still be sent. Preserve a rule's explicit
+                # discard across a concurrent injection and partial flush.
+                return priority > 0, priority <= 0 and bool(span._get_ctx_item("_dd.sampling.discard"))
+            sampled, discard = self.sample_or_discard(span)
+            if discard:
+                span._set_ctx_item("_dd.sampling.discard", True)
+            return sampled, discard
+
     def sample_or_discard(self, span: Span) -> tuple[bool, bool]:
         span._update_tags_from_context()
         matched_rule = _get_highest_precedence_rule_matching(span, self.rules)
@@ -156,9 +173,10 @@ class DatadogSampler:
             sample_rate = matched_rule.sample_rate
         elif not self._rate_limit_always_on:
             key = self._key(span.service, span.get_tag(ENV_KEY))
-            agent_sampler = self._agent_based_samplers.get(key)
+            samplers = self._agent_based_samplers
+            agent_sampler = samplers.get(key)
             if agent_sampler is None:
-                agent_sampler = self._agent_based_samplers.get(self._default_key)
+                agent_sampler = samplers.get(self._default_key)
             if agent_sampler is not None:
                 # Agent service based sampling
                 sampled = agent_sampler.sample(span._trace_id_64bits)
