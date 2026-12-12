@@ -101,9 +101,10 @@ def test_fast_copy_memory_disabled() -> None:
     err=None,
 )
 def test_fast_copy_memory_enabled() -> None:
-    """Sampler runs on the syscall copy during warmup, then upgrades to safe_memcpy."""
+    """Only GIL builds may upgrade from the syscall copy to safe_memcpy."""
     import json
     import os
+    import sysconfig
     import time
     from typing import Any
     from typing import Optional
@@ -123,7 +124,8 @@ def test_fast_copy_memory_enabled() -> None:
     # constructor-time True isn't mistaken for it.
     saw_warmup: bool = False
     saw_upgrade: bool = False
-    deadline: float = time.monotonic() + 10
+    free_threaded = bool(sysconfig.get_config_var("Py_GIL_DISABLED"))
+    deadline: float = time.monotonic() + (3 if free_threaded else 10)
     while time.monotonic() < deadline:
         active: bool = _stack.fast_copy_memory_active()
         if not saw_warmup:
@@ -135,7 +137,7 @@ def test_fast_copy_memory_enabled() -> None:
         time.sleep(0.05)
 
     assert saw_warmup, "Expected the sampler to run on the syscall copy during the warmup window"
-    assert saw_upgrade, "Expected the sampler to upgrade to safe_memcpy after warmup"
+    assert saw_upgrade is not free_threaded
 
     # The upgrade flips the flag at the start of a sampling cycle, but the stats it
     # feeds are only written at the end of that cycle, so stopping here could flush a
@@ -160,11 +162,12 @@ def test_fast_copy_memory_enabled() -> None:
 
     assert metadata is not None, f"Expected an upload window with at least one sampling cycle: {files}"
 
-    assert metadata["fast_copy_memory_user_disabled"] is False, metadata
-    assert metadata["fast_copy_memory_capable"] is True, metadata
+    expected_fast_copy = not free_threaded
+    assert metadata["fast_copy_memory_user_disabled"] is free_threaded, metadata
+    assert metadata["fast_copy_memory_capable"] is expected_fast_copy, metadata
     assert metadata["fast_copy_memory_syscall_fallback"] is False, metadata
-    assert metadata["fast_copy_memory_enabled"] is True, metadata
-    assert metadata["fast_copy_memory_desired"] is True, metadata
+    assert metadata["fast_copy_memory_enabled"] is expected_fast_copy, metadata
+    assert metadata["fast_copy_memory_desired"] is expected_fast_copy, metadata
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="fork/signal tests not supported on Windows")
@@ -179,6 +182,7 @@ def test_fast_copy_memory_enabled() -> None:
 def test_fast_copy_faulthandler_enable_during_warmup() -> None:
     """faulthandler.enable() inside the warmup window must not cost us the handler."""
     import faulthandler
+    import sysconfig
 
     from ddtrace.internal.datadog.profiling.stack import _stack
     from ddtrace.profiling import profiler
@@ -190,17 +194,18 @@ def test_fast_copy_faulthandler_enable_during_warmup() -> None:
     p: profiler.Profiler = profiler.Profiler(tracer=tracer)
     p.start()
 
-    # Inside warmup: inactive but handlers still installed.
+    # Only builds that can upgrade need recovery handlers during warmup.
     assert wait_for_fast_copy_state(_stack, False), "sampler never dropped to the syscall copy"
 
-    # Hooks must reclaim during warmup (were gated on fast_copy_active).
     faulthandler.enable()
-    assert _stack.segv_handler_installed(), "handler not reclaimed after faulthandler.enable()"
+    free_threaded = bool(sysconfig.get_config_var("Py_GIL_DISABLED"))
+    expected_fast_copy = not free_threaded
+    assert _stack.segv_handler_installed() is expected_fast_copy
 
-    upgraded: bool = wait_for_fast_copy_state(_stack, True, timeout=20.0)
+    upgraded: bool = wait_for_fast_copy_state(_stack, True, timeout=5.0 if free_threaded else 20.0)
     p.stop()
 
-    assert upgraded, "faulthandler.enable() during warmup pinned the process to the syscall copy"
+    assert upgraded is expected_fast_copy
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="fork/signal tests not supported on Windows")
@@ -215,6 +220,7 @@ def test_fast_copy_faulthandler_enable_during_warmup() -> None:
 def test_fast_copy_fork_during_warmup() -> None:
     """A child forked mid-warmup re-runs the warmup decision rather than inheriting it."""
     import os
+    import sysconfig
 
     from ddtrace.internal.datadog.profiling.stack import _stack
     from ddtrace.profiling import profiler
@@ -229,18 +235,19 @@ def test_fast_copy_fork_during_warmup() -> None:
     # Fork mid-warmup (gunicorn/celery shape).
     assert wait_for_fast_copy_state(_stack, False), "sampler never dropped to the syscall copy"
 
+    free_threaded = bool(sysconfig.get_config_var("Py_GIL_DISABLED"))
     pid: int = os.fork()
     if pid == 0:
-        # atfork restarts sampler; must not inherit fast_copy_active==false forever.
+        # The child may only upgrade on a GIL build.
         try:
-            child_upgraded: bool = wait_for_fast_copy_state(_stack, True, timeout=20.0)
+            child_upgraded = wait_for_fast_copy_state(_stack, True, timeout=5.0 if free_threaded else 20.0)
         except BaseException:
             os._exit(2)
-        os._exit(0 if child_upgraded else 1)
+        os._exit(0 if child_upgraded is not free_threaded else 1)
 
     status: int
     _, status = os.waitpid(pid, 0)
     p.stop()
 
     assert os.WIFEXITED(status), f"child did not exit normally: {status}"
-    assert os.WEXITSTATUS(status) == 0, "child forked mid-warmup never upgraded to safe_memcpy"
+    assert os.WEXITSTATUS(status) == 0, "wrong copy strategy in child forked during warmup"

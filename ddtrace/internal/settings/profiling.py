@@ -85,8 +85,7 @@ def _is_platform_supported() -> tuple[str, bool]:
         return ("profiling is not supported on 32-bit %s" % system, False)
     if sys.version_info >= (3, 16):
         return ("profiling is not yet supported on Python %d.%d" % sys.version_info[:2], False)
-    # The native collectors are not free-threading safe yet, and importing them re-enables the GIL.
-    if sysconfig.get_config_var("Py_GIL_DISABLED"):
+    if sysconfig.get_config_var("Py_GIL_DISABLED") and sys.version_info < (3, 14):
         return ("profiling is not yet supported on free-threaded builds", False)
     return ("", True)
 
@@ -721,6 +720,16 @@ ddup_failure_msg: t.Optional[str] = platform_unsupported_msg or None
 ddup_is_available: bool = False
 stack_failure_msg: t.Optional[str] = platform_unsupported_msg or None
 stack_is_available: bool = False
+
+if sysconfig.get_config_var("Py_GIL_DISABLED"):
+    # The stack sampler uses kernel snapshots instead of racing interpreter writes with memcpy.
+    config.stack.fast_copy = False  # pyright: ignore[reportAttributeAccessIssue]
+    config.lock.enabled = False
+    config.memory.enabled = False
+    config.heap.enabled = False
+    config.heap.sample_size = 0
+    config.pytorch.enabled = False
+    config.native_heap.enabled = False  # pyright: ignore[reportAttributeAccessIssue]
 
 if not platform_is_supported:
     if config.enabled or _should_arm(config.source):

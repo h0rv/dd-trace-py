@@ -1931,7 +1931,7 @@ if not IS_PYSTON:
             )
         )
 
-    if BUILD_NATIVE_PROFILER and not IS_FREE_THREADED:
+    if BUILD_NATIVE_PROFILER:
         ext_modules.append(
             CMakeExtension(
                 "ddtrace.internal.datadog.profiling.stack._stack",

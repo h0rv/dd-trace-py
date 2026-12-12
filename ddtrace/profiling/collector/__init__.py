@@ -1,3 +1,4 @@
+import sysconfig
 import typing
 
 from ddtrace.internal import service
@@ -30,7 +31,7 @@ class CaptureSampler:
         return False
 
 
-if not typing.TYPE_CHECKING:
+if not typing.TYPE_CHECKING and not sysconfig.get_config_var("Py_GIL_DISABLED"):
     try:
         from ddtrace.profiling.collector._sampler import CaptureSampler  # noqa: F811
     except ImportError:
