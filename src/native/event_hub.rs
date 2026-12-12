@@ -302,7 +302,9 @@ pub fn on(
         let mk_bound = mk.bind(py);
         for (existing_key, existing_cb) in vec.iter_mut() {
             if existing_key.bind(py).is(mk_bound) {
-                *existing_cb = callback;
+                let old = std::mem::replace(existing_cb, callback);
+                drop(guard);
+                drop(old);
                 return Ok(());
             }
         }
@@ -311,7 +313,9 @@ pub fn on(
     // Identity guard: handles exact-same-object re-registration and concurrent races.
     for (existing_key, existing_cb) in vec.iter_mut() {
         if existing_key.bind(py).is(key_bound) {
-            *existing_cb = callback;
+            let old = std::mem::replace(existing_cb, callback);
+            drop(guard);
+            drop(old);
             return Ok(());
         }
     }
@@ -322,17 +326,32 @@ pub fn on(
 #[pyfunction]
 #[pyo3(signature = (event_id=None, callback=None))]
 pub fn reset(py: Python<'_>, event_id: Option<&str>, callback: Option<Py<PyAny>>) {
-    let mut guard = LISTENERS.write().unwrap();
+    // Both equality and dropping the last reference can run Python and reenter the hub.
     if let Some(cb) = callback {
-        if let Some(eid) = event_id {
-            if let Some(vec) = guard.get_mut(eid) {
-                vec.retain(|(_, stored_cb)| stored_cb.bind(py).ne(cb.bind(py)).unwrap_or(true));
-            }
+        let Some(eid) = event_id else { return };
+        let snapshot: Vec<_> = LISTENERS
+            .read()
+            .unwrap()
+            .get(eid)
+            .into_iter()
+            .flatten()
+            .map(|(key, value)| (key.clone_ref(py), value.clone_ref(py)))
+            .collect();
+        let removed: Vec<_> = snapshot
+            .iter()
+            .filter(|(_, value)| !value.bind(py).ne(cb.bind(py)).unwrap_or(true))
+            .collect();
+        if let Some(vec) = LISTENERS.write().unwrap().get_mut(eid) {
+            vec.retain(|(key, value)| {
+                !removed
+                    .iter()
+                    .any(|(k, v)| k.bind(py).is(key.bind(py)) && v.bind(py).is(value.bind(py)))
+            });
         }
     } else if let Some(eid) = event_id {
-        guard.remove(eid);
+        let _removed = LISTENERS.write().unwrap().remove(eid);
     } else {
-        guard.clear();
+        let _removed = std::mem::take(&mut *LISTENERS.write().unwrap());
     }
 }
 

@@ -1,3 +1,4 @@
+import sys
 import threading
 from time import sleep
 from typing import Any
@@ -430,7 +431,8 @@ class TestContextEventsApi(unittest.TestCase):
             thread_that_makes_context.join()
 
         assert results[thread_context_id]["_id"] == thread_context_id
-        assert results[thread_context_id]["parent"] == core.ROOT_CONTEXT_ID
+        expected_parent = "main" if getattr(sys.flags, "thread_inherit_context", False) else core.ROOT_CONTEXT_ID
+        assert results[thread_context_id]["parent"] == expected_parent
         assert results[thread_context_id][data_key] == data_value
         assert results[thread_nested_context_id]["_id"] == thread_nested_context_id
         assert results[thread_nested_context_id]["parent"] == thread_context_id
@@ -707,12 +709,28 @@ def test_on_unnamed_reentrant_eq_does_not_deadlock(clean_event_hub):
     assert eq_called, "__eq__ must be called (and must not deadlock)"
 
 
+def test_reset_listener_comparison_can_register_another_listener(clean_event_hub):
+    class Listener:
+        def __call__(self):
+            pass
+
+        def __ne__(self, other):
+            core.on("added.during.reset", lambda: None)
+            return False
+
+    core.on("reset.compare", Listener())
+    core.reset_listeners("reset.compare", Listener())
+    assert core.has_listeners("added.during.reset")
+    assert not core.has_listeners("reset.compare")
+
+
 def test_core_dispatch_concurrent_same_event(clean_event_hub):
     """N threads all dispatching the same event simultaneously — no lost dispatches."""
-    calls = [0]
+    calls = []
 
     def listener(*_):
-        calls[0] += 1
+        # A read followed by an increment would race in the test itself.
+        calls.append(None)
 
     core.on("concurrent.event", listener)
 
@@ -734,7 +752,7 @@ def test_core_dispatch_concurrent_same_event(clean_event_hub):
         t.join()
 
     assert exceptions == []
-    assert calls[0] == threads * iters
+    assert len(calls) == threads * iters
 
 
 def test_listener_calls_core_api_reentrantly(clean_event_hub):
