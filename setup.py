@@ -825,6 +825,26 @@ class LibraryDownloader(BuildPyCommand):
         if removed:
             print(f"Stripped {removed} build artifact(s) from wheel", flush=True)
 
+        # An incremental wheel build can reuse a directory staged before a
+        # collector was disabled. Never ship an extension for another ABI or
+        # a collector that this build does not declare.
+        if IS_FREE_THREADED and not self.editable_mode:
+            suffix = sysconfig.get_config_var("EXT_SUFFIX")
+            allowed = {Path(*ext.name.split(".")).with_suffix(suffix) for ext in self.distribution.ext_modules or ()}
+            native = Path("ddtrace/internal/datadog/profiling")
+            if BUILD_NATIVE_PROFILER:
+                allowed.add(native / f"libdd_wrapper{suffix}")
+            if BUILD_NATIVE_HEAP_GOTTER:
+                allowed.add(native / f"libdd_heap_gotter{suffix}")
+            for directory in (native, Path("ddtrace/profiling")):
+                for binary in (build_lib / directory).rglob("*"):
+                    if (
+                        binary.is_file()
+                        and binary.suffix in (".so", ".dylib", ".pyd")
+                        and binary.relative_to(build_lib) not in allowed
+                    ):
+                        binary.unlink()
+
 
 class CleanLibraries(CleanCommand):
     @staticmethod
@@ -2022,7 +2042,7 @@ setup(
         "ddtrace.appsec.sca": ["_cve_data.json"],
         "ddtrace.internal": ["third-party.tar.gz"],
         "ddtrace.internal.datadog.profiling": (
-            (["libdd_wrapper*.*"] if BUILD_NATIVE_PROFILER else [])
+            ([f"libdd_wrapper{sysconfig.get_config_var('EXT_SUFFIX')}"] if BUILD_NATIVE_PROFILER else [])
             + (["libdd_heap_gotter*.so", "libdd_heap_gotter*.dylib"] if BUILD_NATIVE_HEAP_GOTTER else [])
         ),
     },

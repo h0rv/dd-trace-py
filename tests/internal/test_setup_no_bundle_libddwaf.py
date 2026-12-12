@@ -3,6 +3,7 @@
 import os
 from pathlib import Path
 import shutil
+from types import SimpleNamespace
 
 import pytest
 
@@ -10,7 +11,7 @@ import pytest
 SETUP_PY = Path(__file__).resolve().parents[2] / "setup.py"
 
 
-def _library_downloader(tmp_path):
+def _library_downloader(tmp_path, *, free_threaded=False):
     """Exec the build_py subclass of setup.py with a stub setuptools base."""
     source = SETUP_PY.read_text()
     code = source[source.index("class LibraryDownloader(BuildPyCommand):") : source.index("class CleanLibraries(")]
@@ -44,6 +45,10 @@ def _library_downloader(tmp_path):
         "HERE": here,
         "LIBDDWAF_DOWNLOAD_DIR": libddwaf_dir,
         "IS_EDITABLE": False,
+        "IS_FREE_THREADED": free_threaded,
+        "BUILD_NATIVE_PROFILER": True,
+        "BUILD_NATIVE_HEAP_GOTTER": False,
+        "sysconfig": SimpleNamespace(get_config_var=lambda key: ".cpython-315t.so"),
         "_WHEEL_EXCLUDED_EXTENSIONS": frozenset([".c"]),
     }
     exec(code, namespace)  # noqa: S102
@@ -51,6 +56,24 @@ def _library_downloader(tmp_path):
     downloader.initialize_options()
     downloader.build_lib = str(tmp_path / "build" / "lib")
     return downloader, libddwaf_dir, downloads
+
+
+def test_free_threaded_wheel_excludes_stale_profiler_libraries(tmp_path):
+    downloader, _, _ = _library_downloader(tmp_path, free_threaded=True)
+    downloader.distribution = SimpleNamespace(ext_modules=[SimpleNamespace(name="ddtrace.profiling.collector._task")])
+    root = Path(downloader.build_lib) / "ddtrace"
+    native = root / "internal/datadog/profiling"
+    collector = root / "profiling/collector"
+    native.mkdir(parents=True)
+    collector.mkdir(parents=True)
+    for name in ("libdd_wrapper.cpython-315t.so", "libdd_wrapper.cpython-314.so", "libdd_heap_gotter.cpython-315t.so"):
+        (native / name).touch()
+    for name in ("_task.cpython-315t.so", "_task.cpython-314.so", "_memalloc.cpython-315t.so"):
+        (collector / name).touch()
+
+    downloader.run()
+
+    assert set(root.rglob("*.so")) == {native / "libdd_wrapper.cpython-315t.so", collector / "_task.cpython-315t.so"}
 
 
 def _bundled_library(libddwaf_dir, arch="aarch64"):
