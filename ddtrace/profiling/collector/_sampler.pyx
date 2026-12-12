@@ -1,3 +1,4 @@
+# cython: freethreading_compatible=True
 # cython: cdivision=True
 # cython: annotation_typing=False
 
@@ -22,8 +23,15 @@ cdef class CaptureSampler:
         return f"CaptureSampler(capture_pct={self.capture_pct!r})"
 
     cpdef bint capture(self):
-        self._counter += self.capture_pct
-        if self._counter >= 100:
-            self._counter -= 100
+        if self.capture_pct == 100:
             return True
-        return False
+        if self.capture_pct == 0:
+            return False
+        # Every lock created by a collector shares this fractional counter.
+        # Only C arithmetic goes inside the section, so it cannot be suspended.
+        with cython.critical_section(self):
+            self._counter += self.capture_pct
+            if self._counter >= 100:
+                self._counter -= 100
+                return True
+            return False

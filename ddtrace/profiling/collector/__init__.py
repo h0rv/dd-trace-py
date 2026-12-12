@@ -1,6 +1,7 @@
 import sysconfig
 import typing
 
+from ddtrace.internal import forksafe
 from ddtrace.internal import service
 from ddtrace.internal.settings.profiling import config
 
@@ -19,16 +20,18 @@ class CaptureSampler:
             raise ValueError("Capture percentage should be between 0 and 100 included")
         self.capture_pct: float = capture_pct
         self._counter: float = 0.0
+        self._lock = forksafe.RLock()
 
     def __repr__(self) -> str:
         return f"CaptureSampler(capture_pct={self.capture_pct})"
 
     def capture(self) -> bool:
-        self._counter += self.capture_pct
-        if self._counter >= 100:
-            self._counter -= 100
-            return True
-        return False
+        with self._lock:
+            self._counter += self.capture_pct
+            if self._counter >= 100:
+                self._counter -= 100
+                return True
+            return False
 
 
 if not typing.TYPE_CHECKING and not sysconfig.get_config_var("Py_GIL_DISABLED"):
