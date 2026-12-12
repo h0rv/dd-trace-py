@@ -507,6 +507,9 @@ Sampler::sampling_thread(const uint64_t seq_num)
 
         try {
             capture_samples(wall_time_us);
+#ifdef Py_GIL_DISABLED
+            echion->finish_task_snapshot();
+#endif
 
             // Collect greenlet count before acquiring the profile lock to avoid
             // holding two locks simultaneously (greenlet lock then profile lock).

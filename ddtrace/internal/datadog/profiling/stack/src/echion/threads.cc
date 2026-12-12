@@ -167,10 +167,14 @@ ThreadInfo::unwind_tasks(EchionSampler& echion, PyThreadState* tstate, microseco
     auto all_tasks = std::move(*maybe_all_tasks);
     echion.add_asyncio_task_count(all_tasks.size());
 
-    // Build the set of live task origins outside the lock. all_tasks is a local
-    // that no other thread touches, so this is safe
+    // Build the set of live task origins outside the lock on the sampling thread.
+#ifdef Py_GIL_DISABLED
+    // Two other event loops must not consume a live child's two-snapshot grace period.
+    auto& all_task_origins = echion.live_task_origins();
+#else
     std::unordered_set<PyObject*> all_task_origins;
     all_task_origins.reserve(all_tasks.size());
+#endif
     std::transform(all_tasks.cbegin(),
                    all_tasks.cend(),
                    std::inserter(all_task_origins, all_task_origins.begin()),
@@ -182,18 +186,16 @@ ThreadInfo::unwind_tasks(EchionSampler& echion, PyThreadState* tstate, microseco
         auto& task_link_map = echion.task_link_map();
         auto& weak_task_link_map = echion.weak_task_link_map();
 
-        // Clean up the task_link_map. Remove entries associated to tasks that
-        // no longer exist.
+#ifndef Py_GIL_DISABLED
         echion.prune_task_links(all_task_origins);
+        echion.prune_weak_task_links(all_task_origins);
+#endif
 
         // Determine the parent tasks from the gather links.
         std::transform(task_link_map.cbegin(),
                        task_link_map.cend(),
                        std::inserter(parent_tasks, parent_tasks.begin()),
                        [](const std::pair<PyObject*, PyObject*>& kv) { return kv.second; });
-
-        // Clean up the weak_task_link_map. Reuse the same all_task_origins set
-        echion.prune_weak_task_links(all_task_origins);
 
         // Determine the parent tasks from the gather (strong) links.
         for (auto& link : task_link_map) {
