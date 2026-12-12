@@ -71,11 +71,11 @@ class RateLimiter:
         """
         # rate limits are tested and mocked in pytest so we need to compute the timestamp here
         # (or move the unit tests to rust)
-        timestamp_ns = time.monotonic_ns()
-        allowed = self._is_allowed(timestamp_ns)
-        # Update counts used to determine effective rate
-        self._update_rate_counts(allowed, timestamp_ns)
-        return allowed
+        with self._lock:
+            timestamp_ns = time.monotonic_ns()
+            allowed = self._is_allowed(timestamp_ns)
+            self._update_rate_counts(allowed, timestamp_ns)
+            return allowed
 
     def _update_rate_counts(self, allowed: bool, timestamp_ns: int) -> None:
         # No tokens have been seen yet, start a new window
@@ -106,15 +106,11 @@ class RateLimiter:
         elif self.rate_limit < 0:
             return True
 
-        # Lock, we need this to be thread safe, it should be shared by all threads
-        with self._lock:
-            self._replenish(timestamp_ns)
-
-            if self.tokens >= 1:
-                self.tokens -= 1
-                return True
-
-            return False
+        self._replenish(timestamp_ns)
+        if self.tokens >= 1:
+            self.tokens -= 1
+            return True
+        return False
 
     def _replenish(self, timestamp_ns: int) -> None:
         try:
@@ -154,11 +150,9 @@ class RateLimiter:
         :returns: Effective sample rate value 0.0 <= rate <= 1.0
         :rtype: :obj:`float``
         """
-        # If we have not had a previous window yet, return current rate
-        if self.prev_window_rate is None:
-            return self._current_window_rate()
-
-        return (self._current_window_rate() + self.prev_window_rate) / 2.0
+        with self._lock:
+            rate = self._current_window_rate()
+            return rate if self.prev_window_rate is None else (rate + self.prev_window_rate) / 2.0
 
     def __repr__(self):
         return (
@@ -279,24 +273,23 @@ class BudgetRateLimiterWithJitter:
 
     def limit(self, f: Optional[Callable[..., Any]] = None, *args: Any, **kwargs: Any) -> Any:
         """Make rate-limited calls to a function with the given arguments."""
-        should_call = False
+        on_exceed = None
         with self._lock:
             should_call = self._has_token()
             if should_call:
                 self._take()
+                self._on_exceed_called = False
             else:
                 self._cap()
+                if not self.call_once or not self._on_exceed_called:
+                    on_exceed = self.on_exceed
+                    self._on_exceed_called = True
 
         if should_call:
-            self._on_exceed_called = False
             return f(*args, **kwargs) if f is not None else None
 
-        if self.on_exceed is not None:
-            if not self.call_once:
-                self.on_exceed()
-            elif not self._on_exceed_called:
-                self.on_exceed()
-                self._on_exceed_called = True
+        if on_exceed is not None:
+            on_exceed()
 
         if self.raise_on_exceed:
             raise RateLimitExceeded()
