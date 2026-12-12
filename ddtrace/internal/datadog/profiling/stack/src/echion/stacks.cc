@@ -71,7 +71,9 @@ unwind_frame(EchionSampler& echion,
     auto result = UnwindResult::Unknown();
     size_t frames_probed_after_limit = 0;
     PyObject* current_frame_addr = frame_addr;
-    while (current_frame_addr != NULL) {
+    // Shim frames do not count toward frames_added. Bound the complete walk
+    // even if a torn snapshot keeps leading to new shim addresses.
+    while (current_frame_addr != NULL && seen_frames.size() < 2 * MAX_STACK_UNWIND_SAFETY_LIMIT) {
         const bool at_limit = result.frames_added >= max_frames_to_add || stack.size() >= MAX_STACK_UNWIND_SAFETY_LIMIT;
         if (at_limit) {
             if (!detect_truncation) {
@@ -120,7 +122,7 @@ unwind_frame(EchionSampler& echion,
         result.frames_added++;
     }
 
-    if (detect_truncation) {
+    if (detect_truncation && current_frame_addr == nullptr) {
         result.truncation = TruncationStatus::NotTruncated;
     }
     return result;

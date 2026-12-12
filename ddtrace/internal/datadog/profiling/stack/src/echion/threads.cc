@@ -1042,7 +1042,10 @@ for_each_thread(EchionSampler& echion, InterpreterInfo& interp, const PyThreadSt
     // Start from the thread list head
     threads.insert(static_cast<PyThreadState*>(interp.tstate_head));
 
-    while (!threads.empty()) {
+    // A concurrent thread teardown can leave a snapshot pointing into reused
+    // memory. Bound traversal even if each read gives a fresh, unseen address.
+    constexpr size_t max_threads = 1 << 16;
+    while (!threads.empty() && seen_threads.size() < max_threads) {
         // Pop the next thread
         PyThreadState* tstate_addr = *threads.begin();
         threads.erase(threads.begin());

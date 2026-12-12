@@ -11,7 +11,10 @@ for_each_interp(_PyRuntimeState* runtime, const std::function<void(InterpreterIn
     // enough for realistic use cases (most applications use 1 interpreter).
     const size_t MAX_INTERPRETERS = 256;
 
-    char* interp_addr = reinterpret_cast<char*>(runtime->interpreters.head);
+    char* interp_addr;
+    if (copy_type(&runtime->interpreters.head, interp_addr)) {
+        return false;
+    }
     char* prev_interp_addr = nullptr;
 
     // Safety: prevent infinite loops from cycles or corrupted interpreter linked lists
