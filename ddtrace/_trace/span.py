@@ -2,6 +2,7 @@ from collections.abc import Mapping
 from io import StringIO
 import math
 import sys
+import sysconfig
 import traceback
 from types import TracebackType
 from typing import Any
@@ -36,6 +37,7 @@ from ddtrace.internal.constants import SPAN_API_DATADOG
 from ddtrace.internal.logger import get_logger
 from ddtrace.internal.native._native import SpanData
 from ddtrace.internal.settings._config import config
+from ddtrace.internal.threads import RLock
 from ddtrace.internal.utils.time import Time
 
 
@@ -58,12 +60,16 @@ def _get_64_highest_order_bits_as_hex(large_int: int) -> str:
     return f"{large_int:032x}"[:16]
 
 
+_FREE_THREADED = bool(sysconfig.get_config_var("Py_GIL_DISABLED"))
+
+
 class Span(SpanData):
     __slots__ = [
         # Public span attributes
         "_store",
         # Internal attributes
         "_ignored_exceptions",
+        "_sampling_lock",
         "_on_finish_callbacks",
         "__weakref__",
     ]
@@ -111,8 +117,10 @@ class Span(SpanData):
                 self._set_link(link.trace_id, link.span_id, link.tracestate, link.flags, link.attributes)
 
         self._parent: Optional[Span] = None
-        self._ignored_exceptions: Optional[list[type[BaseException]]] = None
-        self._store: Optional[dict[str, Any]] = None
+        self._ignored_exceptions: Optional[list[type[BaseException]]] = [] if _FREE_THREADED else None
+        # A shared span must not lose a concurrent first write to a second lazy store.
+        self._store: Optional[dict[str, Any]] = {} if _FREE_THREADED else None
+        self._sampling_lock = RLock() if _FREE_THREADED else None
 
     def _update_tags_from_context(self) -> None:
         ctx = self.context
@@ -128,12 +136,12 @@ class Span(SpanData):
             self._ignored_exceptions.append(exc)
 
     def _set_ctx_item(self, key: str, val: Any) -> None:
-        if not self._store:
+        if self._store is None:
             self._store = {}
         self._store[key] = val
 
     def _set_ctx_items(self, items: dict[str, Any]) -> None:
-        if not self._store:
+        if self._store is None:
             self._store = {}
         self._store.update(items)
 
@@ -154,11 +162,8 @@ class Span(SpanData):
             self._finish_ns(int(finish_time * 1e9))
 
     def _finish_ns(self, finish_time_ns: int) -> None:
-        if self.duration_ns is not None:
+        if not self._try_finish(finish_time_ns):
             return
-
-        # be defensive so we don't die if start isn't set
-        self.duration_ns = finish_time_ns - (self.start_ns or finish_time_ns)
 
         for cb in self._on_finish_callbacks:
             cb(self)
@@ -223,7 +228,7 @@ class Span(SpanData):
         must be strings (or stringable)
         """
         if tags:
-            for k, v in iter(tags.items()):
+            for k, v in (tags.copy() if _FREE_THREADED else tags).items():
                 self.set_tag(k, v)
 
     def remove_tag(self, key: str) -> None:
@@ -257,7 +262,7 @@ class Span(SpanData):
         must be strings (or stringable). Values must be numeric.
         """
         if metrics:
-            for k, v in metrics.items():
+            for k, v in (metrics.copy() if _FREE_THREADED else metrics).items():
                 self.set_metric(k, v)  # ast-grep-ignore: span-set-metric
 
     get_metric = SpanData._get_numeric_attribute

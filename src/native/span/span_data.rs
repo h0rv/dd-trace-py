@@ -11,7 +11,7 @@ use pyo3::{
 use super::attributes::{AttrKey, AttributeMap, AttributeValue};
 use crate::context::Context;
 use crate::ddtrace_utils::flatten_key_value_vec as flatten_key_value_vec_fn;
-use crate::py_lock::{del_item_ignoring_missing, dict_snapshot, with_mut, with_ref};
+use crate::py_lock::{dict_snapshot, with_mut, with_ref};
 use crate::py_string::{PyBackedString, PyTraceData};
 use libdd_trace_utils::span::{
     v04::{
@@ -528,6 +528,21 @@ impl SpanData {
     #[allow(non_snake_case)]
     fn get__trace_id_64bits(slf: &Bound<'_, Self>) -> PyResult<u64> {
         with_ref(slf, |s| (s.trace_id & 0xFFFF_FFFF_FFFF_FFFF) as u64)
+    }
+
+    // Only the caller that sets the duration may run the Python finish callbacks.
+    fn _try_finish(slf: &Bound<'_, Self>, finish_ns: i64) -> PyResult<bool> {
+        with_mut(slf, |s| {
+            if s.duration.is_some() {
+                return false;
+            }
+            s.duration = Some(if s.start == 0 {
+                0
+            } else {
+                finish_ns.saturating_sub(s.start)
+            });
+            true
+        })
     }
 
     // finished property (native for performance - avoids Python property hop)
@@ -1200,13 +1215,9 @@ impl SpanData {
     ) -> pyo3::PyResult<Option<Bound<'py, PyAny>>> {
         match Self::existing_meta_struct_dict(slf)? {
             None => Ok(None),
-            Some(dict) => {
-                let value = dict.get_item(key)?;
-                if value.is_some() {
-                    del_item_ignoring_missing(&dict, key)?;
-                }
-                Ok(value)
-            }
+            Some(dict) => Ok(dict
+                .call_method1("pop", (key, slf.py().None()))?
+                .extract()?),
         }
     }
 
