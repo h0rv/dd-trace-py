@@ -15,6 +15,7 @@ from ddtrace._trace.tracer import Tracer
 from ddtrace.contrib.internal.futures.patch import patch as patch_futures
 from ddtrace.contrib.internal.futures.patch import unpatch as unpatch_futures
 from ddtrace.internal import core
+from ddtrace.internal._context_watcher import is_context_watcher_registered
 from ddtrace.internal.opentelemetry.thread_context import register_otel_thread_context_listener
 
 
@@ -310,8 +311,9 @@ def test_python_context_switch_syncs_active_span(tracer: Tracer):
         assert _published_span_id() == span.span_id
 
         Context().run(core.dispatch, "python.context.switch")
-        # CPython's context watcher restores the outer context after Context.run().
-        if sys.implementation.name == "cpython" and sys.version_info >= (3, 14):
+        # Only an installed watcher restores the outer context after Context.run().
+        # Free-threaded builds rely on explicit dispatch instead.
+        if is_context_watcher_registered():
             assert _published_span_id() == span.span_id
         else:
             assert _published_span_id() is None
