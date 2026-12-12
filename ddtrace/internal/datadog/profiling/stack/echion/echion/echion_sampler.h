@@ -70,6 +70,10 @@ class EchionSampler
     // task_link_map_ and weak_task_link_map_ respectively. Guarded by task_link_map_lock_.
     std::unordered_set<PyObject*> missing_link_children_;
     std::unordered_set<PyObject*> missing_weak_link_children_;
+#ifdef Py_GIL_DISABLED
+    // Sampling thread only. The task link maps are global, but each loop sees only its own children.
+    std::unordered_set<PyObject*> live_task_origins_;
+#endif
 
     // Sampling-thread scratch buffer. Only the single sampling thread
     // (Sampler::sampling_thread) touches this. unwind_frame clears it on
@@ -271,7 +275,22 @@ class EchionSampler
     {
         asyncio_loop_tracked_ = false;
         asyncio_task_count_ = 0;
+#ifdef Py_GIL_DISABLED
+        live_task_origins_.clear();
+#endif
     }
+#ifdef Py_GIL_DISABLED
+    std::unordered_set<PyObject*>& live_task_origins() { return live_task_origins_; }
+
+    void finish_task_snapshot()
+    {
+        if (asyncio_loop_tracked_) {
+            const std::lock_guard<std::mutex> guard(task_link_map_lock_);
+            prune_task_links(live_task_origins_);
+            prune_weak_task_links(live_task_origins_);
+        }
+    }
+#endif
     void mark_asyncio_loop_tracked() { asyncio_loop_tracked_ = true; }
     bool asyncio_loop_tracked() const { return asyncio_loop_tracked_; }
     void add_asyncio_task_count(size_t count) { asyncio_task_count_ += count; }
@@ -367,6 +386,9 @@ class EchionSampler
         new (&greenlet_thread_map_) std::unordered_map<uintptr_t, GreenletInfo::ID>();
         new (&missing_link_children_) std::unordered_set<PyObject*>();
         new (&missing_weak_link_children_) std::unordered_set<PyObject*>();
+#ifdef Py_GIL_DISABLED
+        new (&live_task_origins_) std::unordered_set<PyObject*>();
+#endif
 
         asyncio_boundary_frame_.reset();
         uvloop_boundary_frame_.reset();

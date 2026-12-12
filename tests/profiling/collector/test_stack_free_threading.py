@@ -102,6 +102,52 @@ def test_restart_while_sampling_asyncio_threads() -> None:
         assert all(worker.result() for worker in workers)
 
 
+@pytest.mark.subprocess(env={"DD_PROFILING_OUTPUT_PPROF": "/tmp/stack-parallel-loops"}, err=None)
+def test_parallel_asyncio_loops_keep_task_links() -> None:
+    import asyncio
+    from concurrent.futures import ThreadPoolExecutor
+    import os
+    import threading
+
+    from ddtrace.profiling import Profiler
+    from tests.profiling.collector import pprof_utils
+
+    # Each thread sees only its own tasks. Sampling the other two loops must
+    # not count as two missed snapshots of a live child.
+    ready = threading.Barrier(3, timeout=30)
+
+    async def stable_leaf() -> None:
+        await asyncio.sleep(0.4)
+
+    async def child() -> None:
+        # Look for the parent after several samples, not just at creation.
+        await asyncio.sleep(0.3)
+        await stable_leaf()
+
+    async def parent(index: int) -> None:
+        ready.wait()
+        weak = asyncio.create_task(child(), name=f"weak-{index}")
+        async with asyncio.TaskGroup() as group:
+            group.create_task(child(), name=f"strong-{index}")
+        await weak
+
+    profiler = Profiler(enable_code_provenance=False)
+    profiler.start()
+    try:
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            workers = [pool.submit(asyncio.run, parent(i)) for i in range(3)]
+            for worker in workers:
+                worker.result()
+    finally:
+        profiler.stop()
+
+    profile = pprof_utils.parse_newest_profile(os.environ["DD_PROFILING_OUTPUT_PPROF"] + "." + str(os.getpid()))
+    samples = pprof_utils.get_samples_with_value_type(profile, "wall-time")
+    stable = pprof_utils.get_samples_with_function(profile, samples, "stable_leaf")
+    linked = pprof_utils.get_label_str_values_for_function(profile, stable, "task name", "parent")
+    assert set(linked) == {f"{kind}-{i}" for kind in ("weak", "strong") for i in range(3)}
+
+
 @pytest.mark.subprocess(env={"DD_PROFILING_OUTPUT_PPROF": "/tmp/stack-migration"}, err=None)
 def test_migrated_coroutine_uses_frame_bytecode() -> None:
     import asyncio
