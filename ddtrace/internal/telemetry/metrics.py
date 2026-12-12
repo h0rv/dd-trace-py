@@ -117,20 +117,18 @@ class _PendingWorker:
         recorder = self._recorder
         worker = self._worker
         with _recorder_lock:
-            if recorder._worker is not self:
-                return
-            try:
-                context = register_metric_context(
-                    worker, recorder._metric_type, recorder._namespace, recorder._name, recorder._tags
-                )
-            except Exception:
-                log.debug("Failed to register telemetry metric context for %s", recorder._name, exc_info=True)
-                # Fall back to the noop rather than retrying the registration on every point.
-                recorder._worker = _NOOP_WORKER
-                return
-            recorder._context = context
-            recorder._worker = worker
-        worker.add_point(context, value)
+            if recorder._binding[0] is self:
+                try:
+                    context = register_metric_context(
+                        worker, recorder._metric_type, recorder._namespace, recorder._name, recorder._tags
+                    )
+                except Exception:
+                    log.debug("Failed to register telemetry metric context for %s", recorder._name, exc_info=True)
+                    recorder._rebind(None)
+                    return
+                recorder._binding = (worker, context)
+        # A concurrent first add may already have registered the context. Keep this point too.
+        recorder.add(value)
 
 
 # Process-wide registry of MetricRecorders, doubling as the deduplicating cache behind
@@ -212,7 +210,7 @@ class MetricRecorder:
     writer rebuilds its worker.
     """
 
-    __slots__ = ("_namespace", "_name", "_metric_type", "_tags", "_worker", "_context", "__weakref__")
+    __slots__ = ("_namespace", "_name", "_metric_type", "_tags", "_binding", "__weakref__")
 
     def __init__(
         self,
@@ -225,17 +223,17 @@ class MetricRecorder:
         self._name = name
         self._metric_type = metric_type
         self._tags = tags
-        self._worker: Union[TelemetryWorker, _NoopWorker, _PendingWorker] = _NOOP_WORKER
-        self._context: Optional[MetricContext] = None
+        self._binding: tuple[Union[TelemetryWorker, _NoopWorker, _PendingWorker], Optional[MetricContext]] = (
+            _NOOP_WORKER,
+            None,
+        )
 
     def add(self, value: float = 1) -> None:
         """Record value against this recorder's metric."""
-        # _context is None until the pending worker registers it; the noop and pending workers
-        # both ignore what is passed. mypy can't see that pairing across the union.
-        self._worker.add_point(self._context, value)  # type: ignore[arg-type]
+        # Publish worker and context together so a rebind cannot mix two workers' state.
+        worker, context = self._binding
+        worker.add_point(context, value)  # type: ignore[arg-type]
 
     def _rebind(self, worker: Optional["TelemetryWorker"]) -> None:
         """Point at worker, whose context is registered on the next recorded point."""
-        # Leave _context alone: add() reads _worker and _context separately, so clearing it here
-        # could pair the old real worker with None. The noop and pending workers ignore the stale one.
-        self._worker = _NOOP_WORKER if worker is None else _PendingWorker(self, worker)
+        self._binding = (_NOOP_WORKER if worker is None else _PendingWorker(self, worker), None)

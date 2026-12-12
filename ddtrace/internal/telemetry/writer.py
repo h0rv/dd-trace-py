@@ -983,7 +983,7 @@ class TelemetryWriter:
         # have registered the same context meanwhile. Re-check under the lock so we register (and
         # cache) each context exactly once — a duplicate registration would split the series.
         with self._metric_lock:
-            context = self._metric_contexts.get(key)
+            context = self._metric_contexts.get(key) if worker is self._worker else None
             if context is not None:
                 return context
             # No tags on the context itself; they are sent per point.
@@ -1015,7 +1015,8 @@ class TelemetryWriter:
             if worker is None:
                 return
         context = self._metric_contexts.get((namespace, name, "count"))
-        if context is None:
+        # A refresh can publish the new worker's cache after we selected the old worker.
+        if context is None or worker is not self._worker:
             context = self._register_metric_context(worker, "count", namespace, name)
         if tags:
             worker.add_point_with_tags(context, value, _convert_metric_tags(tags))
@@ -1034,7 +1035,7 @@ class TelemetryWriter:
             if worker is None:
                 return
         context = self._metric_contexts.get((namespace, name, "gauge"))
-        if context is None:
+        if context is None or worker is not self._worker:
             context = self._register_metric_context(worker, "gauge", namespace, name)
         if tags:
             worker.add_point_with_tags(context, value, _convert_metric_tags(tags))
@@ -1053,7 +1054,7 @@ class TelemetryWriter:
             if worker is None:
                 return
         context = self._metric_contexts.get((namespace, name, "rate"))
-        if context is None:
+        if context is None or worker is not self._worker:
             context = self._register_metric_context(worker, "rate", namespace, name)
         if tags:
             worker.add_point_with_tags(context, value, _convert_metric_tags(tags))
@@ -1072,7 +1073,7 @@ class TelemetryWriter:
             if worker is None:
                 return
         context = self._metric_contexts.get((namespace, name, "distribution"))
-        if context is None:
+        if context is None or worker is not self._worker:
             context = self._register_metric_context(worker, "distribution", namespace, name)
         if tags:
             worker.add_point_with_tags(context, value, _convert_metric_tags(tags))

@@ -1904,9 +1904,7 @@ def test_microvm_error_handler_skips_records_below_error(monkeypatch, is_microvm
 
 
 def test_metric_recorder_rebind_keeps_context_paired_with_worker():
-    """add() reads _worker and _context separately. A rebind between those reads (a MicroVM identity
-    refresh on another thread) must not hand the old native worker a None context.
-    """
+    """A concurrent rebind must not give the old worker a new context."""
     from ddtrace.internal.telemetry.constants import TELEMETRY_NAMESPACE
     from ddtrace.internal.telemetry.metrics import MetricRecorder
 
@@ -1917,12 +1915,12 @@ def test_metric_recorder_rebind_keeps_context_paired_with_worker():
     class OldWorker:
         @property
         def add_point(self):
-            # Runs after add() loads _worker and before it loads _context.
+            # Replace the binding while the old worker's method is being resolved.
             recorder._rebind(mock.Mock())
+            recorder.add()
             return lambda context, value: contexts.append(context)
 
-    recorder._worker = OldWorker()
-    recorder._context = old_context
+    recorder._binding = (OldWorker(), old_context)
 
     recorder.add()
 
@@ -1943,11 +1941,12 @@ def test_metric_context_registered_on_replaced_worker_is_not_cached():
     old_context, new_context = object(), object()
 
     with mock.patch(
-        "ddtrace.internal.telemetry.writer.register_metric_context", side_effect=[old_context, new_context]
+        "ddtrace.internal.telemetry.writer.register_metric_context", side_effect=[old_context, new_context, old_context]
     ):
         assert writer._register_metric_context(old_worker, "count", TELEMETRY_NAMESPACE.TRACERS, "m") is old_context
         assert writer._metric_contexts == {}
         assert writer._register_metric_context(new_worker, "count", TELEMETRY_NAMESPACE.TRACERS, "m") is new_context
+        assert writer._register_metric_context(old_worker, "count", TELEMETRY_NAMESPACE.TRACERS, "m") is old_context
 
     assert writer._metric_contexts == {(TELEMETRY_NAMESPACE.TRACERS, "m", "count"): new_context}
 
