@@ -1125,6 +1125,20 @@ def test_dropped_native_writer_stops_exporter_workers():
     assert len(telemetry_writer._worker_subscribers) == subscribers_before
 
 
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS holds the resolver lock across fork preparation")
+@pytest.mark.subprocess(env={"DD_INSTRUMENTATION_TELEMETRY_ENABLED": "false"})
+def test_macos_marks_python_forks_until_runtime_shutdown():
+    from ddtrace.internal import forksafe
+    from ddtrace.internal.native_runtime import get_native_runtime
+
+    runtime = get_native_runtime()
+    assert runtime._prepare_macos_fork in forksafe._registry_before_fork
+    assert runtime._resume_macos_parent in forksafe._registry_after_parent
+    runtime.shutdown(timeout_ms=1000)
+    assert runtime._prepare_macos_fork not in forksafe._registry_before_fork
+    assert runtime._resume_macos_parent not in forksafe._registry_after_parent
+
+
 @pytest.mark.subprocess(env={"DD_INSTRUMENTATION_TELEMETRY_ENABLED": "false"})
 def test_native_writer_does_not_restart_inherited_exporter_workers():
     import os
