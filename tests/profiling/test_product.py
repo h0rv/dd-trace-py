@@ -720,6 +720,7 @@ def test_wanted_collectors_maps_profilers_to_collectors(
 ) -> None:
     monkeypatch.setattr(remoteconfig, "stack_is_available", True)
     monkeypatch.setattr(remoteconfig, "exception_is_available", True)
+    monkeypatch.setattr(remoteconfig, "memory_is_available", True)
 
     assert remoteconfig._wanted_collectors(profilers) == expected
 
@@ -728,8 +729,11 @@ def test_wanted_collectors_keeps_unavailable_collectors_disabled(monkeypatch: py
     monkeypatch.setattr(remoteconfig, "stack_is_available", False)
     monkeypatch.setattr(remoteconfig, "exception_is_available", False)
 
-    profilers = {"cpuTime": True, "wallTime": True, "heapSize": True, "locks": True, "exceptions": True}
-    assert remoteconfig._wanted_collectors(profilers) == _collectors(memory=True, lock=True)
+    monkeypatch.setattr(remoteconfig, "memory_is_available", False)
+    profilers = dict.fromkeys(
+        ("cpuTime", "wallTime", "heapSize", "heapObjects", "allocations", "locks", "exceptions"), True
+    )
+    assert remoteconfig._wanted_collectors(profilers) == _collectors(lock=True)
 
 
 def test_restart_profiler_starts_wanted_collectors(created_profilers: list[dict[str, bool]]) -> None:

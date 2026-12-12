@@ -12,6 +12,7 @@ from ddtrace.internal.service import ServiceStatus
 from ddtrace.internal.settings._config import config as global_config
 from ddtrace.internal.settings.profiling import config as profiling_config
 from ddtrace.internal.settings.profiling import exception_is_available
+from ddtrace.internal.settings.profiling import memory_is_available
 from ddtrace.internal.settings.profiling import stack_is_available
 
 
@@ -396,9 +397,8 @@ def _wanted_collectors(profilers: dict[str, bool]) -> dict[str, bool]:
     """
     return {
         "_stack_collector_enabled": stack_is_available and bool(profilers.get("cpuTime") or profilers.get("wallTime")),
-        "_memory_collector_enabled": bool(
-            profilers.get("heapObjects") or profilers.get("heapSize") or profilers.get("allocations")
-        ),
+        "_memory_collector_enabled": memory_is_available
+        and bool(profilers.get("heapObjects") or profilers.get("heapSize") or profilers.get("allocations")),
         "_lock_collector_enabled": bool(profilers.get("locks")),
         "_exception_profiling_enabled": exception_is_available and bool(profilers.get("exceptions")),
     }

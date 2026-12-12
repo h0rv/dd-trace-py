@@ -9,24 +9,27 @@ from typing import cast
 
 from typing_extensions import Self
 
+from ddtrace.internal import service
+from ddtrace.internal.datadog.profiling import ddup
+from ddtrace.internal.settings.profiling import config
+from ddtrace.internal.settings.profiling import memory_is_available
+from ddtrace.profiling import collector
+
 
 if TYPE_CHECKING:
     # We need the pyright: ignore because pprof_pb2 does not exist as a real module, only as a pyi.
     from tests.profiling.collector import pprof_pb2  # pyright: ignore[reportMissingModuleSource]
 
-try:
-    from ddtrace.profiling.collector import _memalloc
-except ImportError:
-    logging.getLogger(__name__).debug("[profiling] failed to import memalloc", exc_info=True)
-    _memalloc = None  # type: ignore[assignment]
-
-from ddtrace.internal import service
-from ddtrace.internal.datadog.profiling import ddup
-from ddtrace.internal.settings.profiling import config
-from ddtrace.profiling import collector
-
-
 LOG = logging.getLogger(__name__)
+
+_memalloc = None
+if memory_is_available:
+    try:
+        from ddtrace.profiling.collector import _memalloc as _native_memalloc
+
+        _memalloc = _native_memalloc
+    except ImportError:
+        LOG.debug("[profiling] failed to import memalloc", exc_info=True)
 
 
 class MemoryCollector:

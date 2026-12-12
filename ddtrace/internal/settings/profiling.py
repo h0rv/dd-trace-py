@@ -720,6 +720,9 @@ ddup_failure_msg: t.Optional[str] = platform_unsupported_msg or None
 ddup_is_available: bool = False
 stack_failure_msg: t.Optional[str] = platform_unsupported_msg or None
 stack_is_available: bool = False
+# PyMem_SetAllocator cannot safely replace a live allocator while other threads
+# can still dispatch through its function pointers and context.
+memory_is_available = platform_is_supported and not sysconfig.get_config_var("Py_GIL_DISABLED")
 
 if sysconfig.get_config_var("Py_GIL_DISABLED"):
     # The stack sampler uses kernel snapshots instead of racing interpreter writes with memcpy.
