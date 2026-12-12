@@ -67,6 +67,9 @@ class StackCollector(collector.Collector):
         # (which handles any fork that happened since library load) before we
         # register threads and asyncio loops - otherwise those registrations would
         # be wiped out by _stack_atfork_child() in one_time_setup().
+        # This setter rejects a still running sampler. Check it before changing
+        # any settings that a previous sampling thread could still be reading.
+        stack.set_max_frames(self.nframes)
         stack.set_adaptive_sampling(config.stack.adaptive_sampling)
         stack.set_target_overhead(config.stack.adaptive_sampling_target_overhead)
         stack.set_max_sampling_period(config.stack.adaptive_sampling_max_interval)
@@ -74,7 +77,6 @@ class StackCollector(collector.Collector):
         stack.set_p_stable_window_s(config.stack.adaptive_sampling_p_stable_window_s)
         stack.set_p_stable_percentile(config.stack.adaptive_sampling_p_stable_percentile)
         stack.set_max_threads(config.stack.max_threads)
-        stack.set_max_frames(self.nframes)
         stack.set_max_tasks(config.stack.max_tasks)
         stack.set_gc_enabled(config.stack.gc_enabled)
         stack.set_fast_copy(config.stack.fast_copy)

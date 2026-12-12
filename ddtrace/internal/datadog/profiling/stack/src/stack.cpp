@@ -88,16 +88,19 @@ stack_register_fork_cleanup(PyObject* Py_UNUSED(self), PyObject* Py_UNUSED(args)
 static PyObject*
 stack_stop(PyObject* Py_UNUSED(self), PyObject* Py_UNUSED(args))
 {
+    bool sampling_thread_exited;
     Py_BEGIN_ALLOW_THREADS; // Release GIL
 
     // Disable origin-task linking before stopping the sampler so in-flight
     // executor workers cannot re-populate the map during shutdown.
     OriginTaskLinks::get_instance().disable_and_reset();
 
-    const bool sampling_thread_exited = Sampler::get().stop();
+    sampling_thread_exited = Sampler::get().stop();
 
     // Clear SpanLinks so thread-to-span links from this run don't carry over to the next start().
     SpanLinks::get_instance().reset();
+
+    Py_END_ALLOW_THREADS; // Reattach before changing the registry inherited across fork.
 
     // Clearing the native call registry frees the entries that the sampling thread reads, so only clear it once
     // the thread has exited. After a stop timeout, the next start() clears it instead.
@@ -105,8 +108,6 @@ stack_stop(PyObject* Py_UNUSED(self), PyObject* Py_UNUSED(args))
         ProfilerState::get().native_call_registry.reset();
     }
     Sampler::get().set_native_call_registry_reset_pending(!sampling_thread_exited);
-
-    Py_END_ALLOW_THREADS; // Re-acquire GIL
 
     if (Sampler::get().gc_enabled() && !GCFrameTracker::get().uninstall_current_interpreter()) {
         return nullptr;
