@@ -672,6 +672,12 @@ Sampler::postfork_child()
     // inherited storage instead of traversing potentially inconsistent state in clear() or push_back().
     new (&interpreter_candidates) std::vector<InterpreterInfo>();
     new (&thread_candidates) std::vector<ThreadCandidate>();
+    new (&process_delta_window) std::vector<double>();
+    process_delta_window_head = 0;
+#if PY_VERSION_HEX >= 0x030b0000
+    // The vanished sampling thread may have been resizing the chunk buffers.
+    stack_chunk = nullptr;
+#endif
 
     // Drop any error inherited from the parent: the parent reports its own errors, and
     // reporting it again here would attribute it to the wrong process.
@@ -900,11 +906,14 @@ Sampler::start()
     }
 #endif
 
+    // Claim the single writer before launch. In particular, do not start a
+    // second sampler if a previous stop timed out waiting for its last sample.
+    if (thread_running.exchange(true)) {
+        return false;
+    }
+    process_count = 0;
+    sampler_thread_count = 0;
     sampler_active_.store(true);
-
-    // Mark the thread as running before it is launched, not from the thread itself: otherwise an
-    // immediate stop() would early exit and the sampling thread would keep running indefinitely.
-    thread_running.store(true);
 
     // Launch the sampling thread.
     // Thread lifetime is bounded by the value of the sequence number.  When it is changed from the value the thread was

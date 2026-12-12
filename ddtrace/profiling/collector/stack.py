@@ -136,6 +136,10 @@ class StackCollector(collector.Collector):
                 local_root_span_id = local_root.span_id
                 local_root_span_type = local_root.span_type
             stack.link_span(span_id, local_root_span_id, local_root_span_type)
+            # Finish may already have dispatched while we were reading the root,
+            # before the native link operation registered itself as pending.
+            if span.finished:
+                stack.unlink_span(span_id)
         elif isinstance(span, Context) and span.span_id is not None:
             local_root_span_id, span_type = context_meta.read_profiler_link(span)
             stack.link_span(span.span_id, local_root_span_id, span_type)

@@ -92,19 +92,26 @@ SpanLinks::reset()
     std::lock_guard<std::mutex> lock(mtx);
     key_to_span.clear();
     span_to_keys.clear();
+    // A callback can still be between on_link_start and link_span. Keep its
+    // count until it returns, but make it remove any link it publishes.
+    for (auto& entry : pending_span_links) {
+        entry.second.finished = true;
+    }
 }
 
 void
 SpanLinks::on_link_start(uint64_t span_id)
 {
+    std::lock_guard<std::mutex> lock(mtx);
     ++pending_span_links[span_id].count;
 }
 
 bool
 SpanLinks::on_link_end(uint64_t span_id)
 {
+    std::lock_guard<std::mutex> lock(mtx);
     auto pending_span = pending_span_links.find(span_id);
-    if (--pending_span->second.count != 0) {
+    if (pending_span == pending_span_links.end() || --pending_span->second.count != 0) {
         return false;
     }
 
@@ -116,6 +123,7 @@ SpanLinks::on_link_end(uint64_t span_id)
 bool
 SpanLinks::on_span_finish(uint64_t span_id)
 {
+    std::lock_guard<std::mutex> lock(mtx);
     auto pending_span = pending_span_links.find(span_id);
     if (pending_span == pending_span_links.end()) {
         return true;

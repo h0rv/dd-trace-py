@@ -84,7 +84,7 @@ class SpanLinks
     void unlink_finished_span(uint64_t span_id);
     void reset();
 
-    // These lifecycle methods run with the GIL held, before or after a native map mutation that releases it.
+    // Lifecycle callbacks may overlap on free-threaded builds.
     void on_link_start(uint64_t span_id);
     bool on_link_end(uint64_t span_id);
     bool on_span_finish(uint64_t span_id);
@@ -108,7 +108,7 @@ class SpanLinks
     KeyToSpanMap key_to_span;
     SpanToKeysMap span_to_keys;
 
-    // Protected by the GIL. This bridges lifecycle callback order to mutations that release it above.
+    // Protected by mtx, like both indexes above.
     std::unordered_map<uint64_t, PendingSpanLink> pending_span_links;
 
     // Private Constructor/Destructor
