@@ -217,6 +217,20 @@ def test_sampling_processor_discard_drops_matching_rejected_trace():
     assert _dropped_points(mock_add) == [1]
 
 
+def test_sampling_processor_remembers_discard_after_early_sampling():
+    aggr = SpanAggregator(partial_flush_enabled=False, partial_flush_min_spans=0)
+    aggr.writer = DummyWriter()
+    sampler = DatadogSampler(rules=[TraceSamplingRule(sample_rate=0.0, discard=True)])
+    aggr.sampling_processor.sampler = sampler
+    span = Span("root", on_finish=[aggr.on_span_finish])
+    if span._sampling_lock is None:
+        pytest.skip("free-threaded sampling guard")
+    aggr.on_span_start(span)
+    assert sampler.sample_once(span) == (False, True)
+    span.finish()
+    assert aggr.writer.pop() == []
+
+
 def test_sampling_processor_discard_has_no_effect_when_rule_keeps_trace():
     """discard=True only applies to chunks the rule rejects; a kept chunk still passes through."""
     aggr = SpanAggregator(partial_flush_enabled=False, partial_flush_min_spans=0)

@@ -247,7 +247,7 @@ class Tracer:
         self.shutdown(timeout=self.SHUTDOWN_TIMEOUT)
 
     def sample(self, span):
-        self._sampler.sample(span)
+        self._sampler.sample_once(span)
 
     def _sample_before_fork(self) -> None:
         span = self.current_root_span()
@@ -436,6 +436,7 @@ class Tracer:
 
     def _child_after_fork(self):
         self._pid = getpid()
+        self._shutdown_lock = Lock()
         # The rebuild below takes the aggregator lock, which the parent might have forked while
         # another of its threads held it.
         self._span_aggregator.reset_lock_after_fork()
@@ -767,7 +768,7 @@ class Tracer:
 
         # Only call span processors if the tracer is enabled (even if APM opted out)
         if self.enabled or standalone_config.apm_opt_out or config._llmobs_enabled:
-            for p in chain(self._span_processors, SpanProcessor.__processors__, [self._span_aggregator]):
+            for p in chain(self._span_processors, tuple(SpanProcessor.__processors__), [self._span_aggregator]):
                 if p:
                     p.on_span_start(span)
         # A refresh can fail after this span observed the new generation, leaving the discarded writer
@@ -833,7 +834,7 @@ class Tracer:
 
         # Only call span processors if the tracer is enabled (even if APM opted out)
         if self.enabled or standalone_config.apm_opt_out or config._llmobs_enabled:
-            for p in chain(self._span_processors, SpanProcessor.__processors__, [self._span_aggregator]):
+            for p in chain(self._span_processors, tuple(SpanProcessor.__processors__), [self._span_aggregator]):
                 if p:
                     p.on_span_finish(span)
 
@@ -1146,8 +1147,13 @@ class Tracer:
 
         :param dict tags: dict of tags to set at tracer level
         """
-        self._tags.update(tags)
-        self._span_aggregator._set_resource_attributes(self._tags)
+        self._update_tags(tags, replace=False)
+
+    def _update_tags(self, tags: dict[str, str], *, replace: bool) -> None:
+        # Publish a new dict. Span creation can iterate the previous one without a lock.
+        with self._post_fork_lock:
+            self._tags = tags.copy() if replace else self._tags | tags
+            self._span_aggregator._set_resource_attributes(self._tags)
 
     def shutdown(self, timeout: Optional[float] = None) -> None:
         """Shutdown the tracer and flush finished traces. Avoid calling shutdown multiple times.
@@ -1179,7 +1185,7 @@ class Tracer:
                 if locked:
                     self._post_fork_lock.release()
             self._new_process = False
-            for processor in chain(self._span_processors, SpanProcessor.__processors__, [self._span_aggregator]):
+            for processor in chain(self._span_processors, tuple(SpanProcessor.__processors__), [self._span_aggregator]):
                 if processor:
                     processor.shutdown(timeout)
             self.enabled = False
