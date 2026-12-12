@@ -1,9 +1,26 @@
 from pathlib import Path
+import sys
+from types import SimpleNamespace
 import unittest.mock
 
 from ddtrace import _monkey
 from tests.subprocesstest import SubprocessTestCase
 from tests.subprocesstest import run_in_subprocess
+
+
+def test_reentrant_patch_preserves_submodule_requests(monkeypatch):
+    monkeypatch.setattr(_monkey.config, "_trace_safe_instrumentation_enabled", False)
+    path = "synthetic.%s.patch"
+    nested = _monkey._on_import_factory("example", path, patch_indicator=["second"])
+    module = SimpleNamespace(
+        patch=unittest.mock.Mock(side_effect=lambda: nested(None)), patch_submodules=unittest.mock.Mock()
+    )
+    monkeypatch.setitem(sys.modules, path % "example", module)
+
+    _monkey._on_import_factory("example", path, patch_indicator=["first"])(None)
+
+    module.patch.assert_called_once_with()
+    assert module.patch_submodules.call_args_list == [unittest.mock.call(["first"]), unittest.mock.call(["second"])]
 
 
 class TestPatching(SubprocessTestCase):
@@ -107,6 +124,8 @@ class TestPatching(SubprocessTestCase):
 
     @run_in_subprocess(env_overrides=dict(DD_TRACE_SAFE_INSTRUMENTATION_ENABLED="true"))
     def test_patch_guardrails_with_unsupported_integration_version(self):
+        import sqlite3
+
         # spy on fastapi get_version method and return a fake version we don't support
         with unittest.mock.patch("ddtrace.contrib.internal.fastapi.patch.get_version", return_value="0.0.0"):
             # Spy on the telemetry writer to ensure that the integration is reported as not patched.
@@ -138,5 +157,5 @@ class TestPatching(SubprocessTestCase):
                     True,
                     True,
                     "",
-                    version="3.46.1",
+                    version=sqlite3.sqlite_version,
                 )

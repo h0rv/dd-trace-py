@@ -15,6 +15,7 @@ from ddtrace.internal.utils.deprecations import deprecate
 from ddtrace.vendor.packaging.specifiers import SpecifierSet
 from ddtrace.vendor.packaging.version import Version
 
+from .internal import forksafe
 from .internal import telemetry
 from .internal.logger import get_logger
 from .internal.utils import formats
@@ -140,6 +141,9 @@ CONTRIB_DEPENDENCIES = {
 }
 
 _PATCHED_MODULES = set()
+_PATCH_LOCK = forksafe.Lock()
+_PATCHING: dict[str, list[Union[bool, list[str]]]] = {}
+forksafe.register(_PATCHING.clear)
 
 # Module names that need to be patched for a given integration. If the module
 # name coincides with the integration name, then there is no need to add an
@@ -291,9 +295,30 @@ def _on_import_factory(
             if config._trace_safe_instrumentation_enabled:
                 check_module_compatibility(imported_module, module, hook.__name__)
 
-            imported_module.patch()
-            if hasattr(imported_module, "patch_submodules"):
-                imported_module.patch_submodules(patch_indicator)
+            # Imports can run hooks recursively. Never wait on a patch that may itself
+            # be waiting for this thread's import lock.
+            with _PATCH_LOCK:
+                if module in _PATCHING:
+                    _PATCHING[module].append(patch_indicator)
+                    return
+                _PATCHING[module] = []
+            try:
+                imported_module.patch()
+                # A concurrent request may select different submodules. Drain those
+                # requests before relinquishing ownership, without patching twice.
+                pending = [patch_indicator]
+                while pending:
+                    if hasattr(imported_module, "patch_submodules"):
+                        for indicator in pending:
+                            imported_module.patch_submodules(indicator)
+                    with _PATCH_LOCK:
+                        pending = _PATCHING.pop(module, [])
+                        if pending:
+                            _PATCHING[module] = []
+            except BaseException:
+                with _PATCH_LOCK:
+                    _PATCHING.pop(module, None)
+                raise
 
         except IncompatibleModuleException as e:
             log.error(
@@ -418,4 +443,4 @@ def patch(raise_errors: bool = True, **patch_modules: Union[list[str], bool]) ->
 
 def _get_patched_modules() -> set[str]:
     """Get the list of patched modules"""
-    return _PATCHED_MODULES
+    return _PATCHED_MODULES.copy()

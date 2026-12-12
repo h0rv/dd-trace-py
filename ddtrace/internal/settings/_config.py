@@ -10,6 +10,7 @@ from typing import Optional
 from typing import Union
 
 from ddtrace.internal import _service_state
+from ddtrace.internal import forksafe
 from ddtrace.internal import gitmetadata
 from ddtrace.internal.constants import _PROPAGATION_BEHAVIOR_DEFAULT
 from ddtrace.internal.constants import _PROPAGATION_BEHAVIOR_IGNORE
@@ -496,6 +497,7 @@ class Config:
 
         # Use a dict as underlying storing mechanism for integration configs
         self._integration_configs: dict[str, IntegrationConfig] = {}
+        self._integration_lock = forksafe.RLock()
         # Union of `_default_service*` string values from integrations registered via `_add`.
         self._integration_default_services: frozenset[str] = frozenset()
 
@@ -919,8 +921,8 @@ class Config:
             return self._integration_configs[name]
         elif name in INTEGRATION_CONFIGS:
             # Allows for accessing integration configs before an integration is patched
-            self._integration_configs[name] = IntegrationConfig(self, name)
-            return self._integration_configs[name]
+            with self._integration_lock:
+                return self._integration_configs.setdefault(name, IntegrationConfig(self, name))
         raise AttributeError(f"{type(self)} object has no attribute {name}, {name} is not a valid configuration")
 
     def __reduce__(self) -> tuple[Any, tuple[Any, ...]]:
@@ -974,9 +976,13 @@ class Config:
             )
             return
 
+        settings = deepcopy(settings)
+        with self._integration_lock:
+            self._register_integration(integration, settings, merge)
+
+    def _register_integration(self, integration, settings, merge):
         # DEV: Use `getattr()` to call our `__getattr__` helper
         existing = getattr(self, integration)
-        settings = deepcopy(settings)
 
         if merge:
             # DEV: This may appear backwards keeping `existing` as the "source" and `settings` as
@@ -1025,7 +1031,7 @@ class Config:
 
     def __repr__(self):
         cls = self.__class__
-        integrations = ", ".join(self._integration_configs.keys())
+        integrations = ", ".join(self._integration_configs.copy())
         rc_configs = ", ".join(self._config.keys())
         return f"{cls.__module__}.{cls.__name__} integration_configs={integrations} rc_configs={rc_configs}"
 
