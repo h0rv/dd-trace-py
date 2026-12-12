@@ -775,16 +775,15 @@ else:
         config.stack.enabled = False  # pyright: ignore[reportAttributeAccessIssue]
         config.install = False  # pyright: ignore[reportAttributeAccessIssue]
 
-# Exception profiling requires sys.monitoring (Python 3.12+) and is not
-# supported on free-threaded builds.  Disable the config so that
-# config_str() / profiler_config tags reflect the effective collector state.
+# Disable exception profiling when sys.monitoring is unavailable so the
+# profiler_config tag reflects the effective collector state.
 
 
 def _check_for_exception_available() -> tuple[str, bool]:
     if not hasattr(sys, "monitoring"):
         return ("sys.monitoring unavailable (requires Python 3.12+)", False)
-    if sysconfig.get_config_var("Py_GIL_DISABLED"):
-        return ("not supported on free-threaded builds", False)
+    if sysconfig.get_config_var("Py_GIL_DISABLED") and not platform_is_supported:
+        return (platform_unsupported_msg, False)
     return ("", True)
 
 
